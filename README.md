@@ -20,9 +20,13 @@ La serie anual de la UMA inició en 2016 (11 observaciones oficiales hasta 2026)
 
 Conforme al **Artículo 4 de la Ley para Determinar el Valor de la UMA**, el cálculo oficial es determinístico:
 
-$$\text{UMA}_{\text{diaria},\, t} = \operatorname{round}_2\!\left(\text{UMA}_{\text{diaria},\, t-1} \times \left(1 + \operatorname{round}_4\!\left(\frac{\text{INPC}_{\text{dic } t-1}}{\text{INPC}_{\text{dic } t-2}} - 1\right)\right)\right)$$
+$$
+\text{UMA}_{\text{diaria},\, t} = \mathrm{round}_2\left(\text{UMA}_{\text{diaria},\, t-1} \times \left(1 + \mathrm{round}_4\left(\frac{\text{INPC}_{\text{dic } t-1}}{\text{INPC}_{\text{dic } t-2}} - 1\right)\right)\right)
+$$
 
-$$\text{UMA}_{\text{mensual}} = \operatorname{round}_2\!\left(\text{UMA}_{\text{diaria}} \times 30.4\right) \qquad \text{UMA}_{\text{anual}} = \operatorname{round}_2\!\left(\text{UMA}_{\text{mensual}} \times 12\right)$$
+$$
+\text{UMA}_{\text{mensual}} = \mathrm{round}_2\left(\text{UMA}_{\text{diaria}} \times 30.4\right) \qquad \text{UMA}_{\text{anual}} = \mathrm{round}_2\left(\text{UMA}_{\text{mensual}} \times 12\right)
+$$
 
 En consecuencia, el motor desacopla el problema en dos etapas:
 
