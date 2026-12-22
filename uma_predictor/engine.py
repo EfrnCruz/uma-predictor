@@ -214,12 +214,56 @@ class UMAPredictor:
     def dataset(self) -> ForecastDataset:
         return self._dataset
 
-    def refresh_data(self) -> int:
-        """Consulta al proveedor configurado y fusiona observaciones nuevas."""
-        obs = self.provider.fetch()
+    def refresh_data(self, force_refresh: bool = False) -> dict[str, Any]:
+        """Consulta al proveedor configurado, fusiona observaciones nuevas y devuelve resumen."""
+        try:
+            obs = self.provider.fetch(force_refresh=force_refresh)
+        except TypeError:
+            obs = self.provider.fetch()
         before = len(self._dataset.inpc)
         self._dataset.merge_observations(obs)
-        return len(self._dataset.inpc) - before
+        added = len(self._dataset.inpc) - before
+        latest = self._dataset.latest_ym()
+        return {
+            "added": added,
+            "total_observations": len(self._dataset.inpc),
+            "latest_inpc_ym": ym_to_str(latest) if latest else None,
+            "sources": self.source_status(),
+        }
+
+    def source_status(self) -> dict[str, Any]:
+        """Devuelve el estado actual de las fuentes de INPC sin exponer tokens."""
+        latest = self._dataset.latest_ym()
+        latest_obs = self._dataset.inpc.get(latest) if latest else None
+        active_sources = sorted({o.source for o in self._dataset.inpc.values()})
+        if hasattr(self.provider, "status"):
+            raw = self.provider.status()
+            provider_list = raw.get("providers") if isinstance(raw.get("providers"), list) else [raw]
+        else:
+            provider_list = [
+                {
+                    "name": getattr(self.provider, "name", type(self.provider).__name__),
+                    "configured": True,
+                    "live": False,
+                    "series_or_indicator": None,
+                    "last_sync": None,
+                    "last_count": len(self._dataset.inpc),
+                    "last_error": None,
+                }
+            ]
+        live_connected = any(
+            bool(p.get("live")) and bool(p.get("configured")) and int(p.get("last_count") or 0) > 0
+            for p in provider_list
+        )
+        return {
+            "latest_inpc_ym": ym_to_str(latest) if latest else None,
+            "latest_inpc_value": latest_obs.value if latest_obs else None,
+            "latest_inpc_source": latest_obs.source if latest_obs else None,
+            "total_observations": len(self._dataset.inpc),
+            "live_connected": live_connected,
+            "active_data_sources": active_sources,
+            "providers": provider_list,
+        }
 
     def add_observations(self, obs: Sequence[InpcObservation]) -> None:
         self._dataset.merge_observations(obs)

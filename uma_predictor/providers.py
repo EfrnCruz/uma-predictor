@@ -1,4 +1,4 @@
-"""Proveedores de datos INPC (offline, CSV/JSON, Banxico SIE, INEGI BIE) con cache TTL."""
+"""Proveedores de datos INPC (offline, CSV/JSON, Banxico SIE, INEGI BIE) con cache TTL y trazabilidad."""
 from __future__ import annotations
 
 import json
@@ -6,8 +6,9 @@ import os
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 from .data import (
     BUILTIN_INPC_MONTHLY,
@@ -17,10 +18,17 @@ from .data import (
 )
 
 
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
 class DataProvider(Protocol):
     name: str
 
-    def fetch(self) -> list[InpcObservation]:
+    def fetch(self, force_refresh: bool = False) -> list[InpcObservation]:
+        ...
+
+    def status(self) -> dict[str, Any]:
         ...
 
 
@@ -30,9 +38,22 @@ class StaticProvider:
     def __init__(self, observations: Sequence[InpcObservation] | None = None, name: str = "static") -> None:
         self.name = name
         self._observations = list(observations) if observations is not None else list(BUILTIN_INPC_MONTHLY)
+        self._last_count = len(self._observations)
 
-    def fetch(self) -> list[InpcObservation]:
+    def fetch(self, force_refresh: bool = False) -> list[InpcObservation]:
+        self._last_count = len(self._observations)
         return list(self._observations)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "configured": True,
+            "live": False,
+            "series_or_indicator": "INPC base 2q jul 2018 (integrada)",
+            "last_sync": None,
+            "last_count": self._last_count,
+            "last_error": None,
+        }
 
 
 class FileProvider:
@@ -41,23 +62,48 @@ class FileProvider:
     def __init__(self, path: str | Path, name: str = "file") -> None:
         self.name = name
         self.path = Path(path)
+        self._last_sync: str | None = None
+        self._last_count = 0
+        self._last_error: str | None = None
 
-    def fetch(self) -> list[InpcObservation]:
+    def fetch(self, force_refresh: bool = False) -> list[InpcObservation]:
         if not self.path.is_file():
+            self._last_error = "Archivo no encontrado."
+            self._last_count = 0
             return []
-        suffix = self.path.suffix.lower()
-        if suffix == ".json":
-            return load_inpc_json(self.path, source=self.name)
-        return load_inpc_csv(self.path, source=self.name)
+        try:
+            suffix = self.path.suffix.lower()
+            obs = load_inpc_json(self.path, source=self.name) if suffix == ".json" else load_inpc_csv(self.path, source=self.name)
+            self._last_sync = _utc_iso()
+            self._last_count = len(obs)
+            self._last_error = None
+            return obs
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._last_error = f"Error al leer archivo: {exc}"
+            return []
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "configured": self.path.is_file(),
+            "live": False,
+            "series_or_indicator": self.path.name,
+            "last_sync": self._last_sync,
+            "last_count": self._last_count,
+            "last_error": self._last_error,
+        }
 
 
 class _CachedHttpProvider:
-    """Base con cache JSON local en disco y TTL para evitar llamadas de red repetitivas."""
+    """Base con cache JSON local en disco, TTL y trazabilidad sin exponer tokens."""
 
     def __init__(self, cache_path: str | Path | None, ttl_seconds: int, timeout: float) -> None:
         self.cache_path = Path(cache_path) if cache_path else None
         self.ttl_seconds = max(0, int(ttl_seconds))
         self.timeout = float(timeout)
+        self._last_sync: str | None = None
+        self._last_count: int = 0
+        self._last_error: str | None = None
 
     def _read_cache(self, allow_stale: bool = False) -> list[InpcObservation] | None:
         if not self.cache_path or not self.cache_path.is_file():
@@ -68,7 +114,7 @@ class _CachedHttpProvider:
             if not allow_stale and (time.time() - ts) > self.ttl_seconds:
                 return None
             items = payload.get("observations") or []
-            return [
+            obs = [
                 InpcObservation(
                     year=int(it["year"]),
                     month=int(it["month"]),
@@ -78,6 +124,10 @@ class _CachedHttpProvider:
                 )
                 for it in items
             ]
+            if ts > 0:
+                self._last_sync = datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            self._last_count = len(obs)
+            return obs
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
@@ -100,6 +150,18 @@ class _CachedHttpProvider:
             raw = resp.read().decode("utf-8")
         return json.loads(raw)
 
+    @staticmethod
+    def _format_http_error(exc: Exception) -> str:
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in (401, 403):
+                return f"Token invalido o no autorizado (HTTP {exc.code})."
+            return f"Error HTTP {exc.code} al consultar la API oficial."
+        if isinstance(exc, TimeoutError):
+            return "Tiempo de espera agotado al consultar la API."
+        if isinstance(exc, urllib.error.URLError):
+            return "No fue posible conectar con la API (sin red o host inaccesible)."
+        return "Respuesta inesperada de la API oficial."
+
 
 class BanxicoSieProvider(_CachedHttpProvider):
     """Conector a la API SIE de Banxico (serie SP1: INPC indice general mensual)."""
@@ -118,7 +180,7 @@ class BanxicoSieProvider(_CachedHttpProvider):
         timeout: float = 10.0,
     ) -> None:
         super().__init__(cache_path=cache_path, ttl_seconds=ttl_seconds, timeout=timeout)
-        self._token = token if token is not None else os.environ.get("BANXICO_TOKEN", "")
+        self._token = (token if token is not None else os.environ.get("BANXICO_TOKEN", "")).strip()
         self.series_id = series_id
         self.start_date = start_date
         self.end_date = end_date
@@ -129,11 +191,25 @@ class BanxicoSieProvider(_CachedHttpProvider):
             return f"{base}/{self.start_date}/{self.end_date}"
         return f"{base}/{self.start_date}/9999-12-31"
 
-    def fetch(self) -> list[InpcObservation]:
-        cached = self._read_cache(allow_stale=False)
-        if cached is not None:
-            return cached
+    def status(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "configured": bool(self._token),
+            "live": True,
+            "series_or_indicator": self.series_id,
+            "last_sync": self._last_sync,
+            "last_count": self._last_count,
+            "last_error": self._last_error,
+        }
+
+    def fetch(self, force_refresh: bool = False) -> list[InpcObservation]:
+        if not force_refresh:
+            cached = self._read_cache(allow_stale=False)
+            if cached is not None:
+                self._last_error = None
+                return cached
         if not self._token:
+            self._last_error = None
             return self._read_cache(allow_stale=True) or []
         try:
             data = self._http_get_json(
@@ -142,8 +218,12 @@ class BanxicoSieProvider(_CachedHttpProvider):
             )
             obs = self.parse_response(data)
             self._write_cache(obs)
+            self._last_sync = _utc_iso()
+            self._last_count = len(obs)
+            self._last_error = None
             return obs
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError):
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
+            self._last_error = self._format_http_error(exc)
             return self._read_cache(allow_stale=True) or []
 
     def parse_response(self, payload: dict) -> list[InpcObservation]:
@@ -155,7 +235,6 @@ class BanxicoSieProvider(_CachedHttpProvider):
                 if not dato or dato.upper() == "N/E":
                     continue
                 fecha = str(item.get("fecha") or "").strip()
-                # Formato Banxico: DD/MM/YYYY
                 parts = fecha.split("/")
                 if len(parts) != 3:
                     continue
@@ -182,7 +261,7 @@ class InegiBieProvider(_CachedHttpProvider):
         timeout: float = 10.0,
     ) -> None:
         super().__init__(cache_path=cache_path, ttl_seconds=ttl_seconds, timeout=timeout)
-        self._token = token if token is not None else os.environ.get("INEGI_TOKEN", "")
+        self._token = (token if token is not None else os.environ.get("INEGI_TOKEN", "")).strip()
         self.indicator_id = indicator_id
 
     def _build_url(self) -> str:
@@ -191,18 +270,36 @@ class InegiBieProvider(_CachedHttpProvider):
             f"{self.indicator_id}/es/00000/false/BIE-BISE/2.0/{self._token}?type=json"
         )
 
-    def fetch(self) -> list[InpcObservation]:
-        cached = self._read_cache(allow_stale=False)
-        if cached is not None:
-            return cached
+    def status(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "configured": bool(self._token),
+            "live": True,
+            "series_or_indicator": self.indicator_id,
+            "last_sync": self._last_sync,
+            "last_count": self._last_count,
+            "last_error": self._last_error,
+        }
+
+    def fetch(self, force_refresh: bool = False) -> list[InpcObservation]:
+        if not force_refresh:
+            cached = self._read_cache(allow_stale=False)
+            if cached is not None:
+                self._last_error = None
+                return cached
         if not self._token:
+            self._last_error = None
             return self._read_cache(allow_stale=True) or []
         try:
             data = self._http_get_json(self._build_url())
             obs = self.parse_response(data)
             self._write_cache(obs)
+            self._last_sync = _utc_iso()
+            self._last_count = len(obs)
+            self._last_error = None
             return obs
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError):
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
+            self._last_error = self._format_http_error(exc)
             return self._read_cache(allow_stale=True) or []
 
     def parse_response(self, payload: dict) -> list[InpcObservation]:
@@ -239,15 +336,44 @@ class CompositeProvider:
         self.name = name
         self.providers = list(providers)
 
-    def fetch(self) -> list[InpcObservation]:
+    def fetch(self, force_refresh: bool = False) -> list[InpcObservation]:
         merged: dict[tuple[int, int], InpcObservation] = {}
-        # Ejecuta de menor a mayor prioridad si se desea, o en orden fusionando sin borrar.
+        # Recorre de menor a mayor prioridad para que los primeros sobrescriban a los ultimos.
         for provider in reversed(self.providers):
             try:
-                obs = provider.fetch()
+                obs = provider.fetch(force_refresh=force_refresh)
+            except TypeError:
+                try:
+                    obs = provider.fetch()
+                except Exception:
+                    continue
             except Exception:
                 continue
             for item in obs:
                 if item.value > 0:
                     merged[item.ym] = item
         return [merged[k] for k in sorted(merged)]
+
+    def status(self) -> dict[str, Any]:
+        children = []
+        for p in self.providers:
+            if hasattr(p, "status"):
+                children.append(p.status())
+            else:
+                children.append(
+                    {
+                        "name": getattr(p, "name", type(p).__name__),
+                        "configured": True,
+                        "live": False,
+                        "series_or_indicator": None,
+                        "last_sync": None,
+                        "last_count": 0,
+                        "last_error": None,
+                    }
+                )
+        return {
+            "name": self.name,
+            "configured": any(c.get("configured") for c in children),
+            "live": any(c.get("live") and c.get("configured") for c in children),
+            "providers": children,
+        }

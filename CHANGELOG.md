@@ -2,6 +2,14 @@
 
 Todos los cambios relevantes de `uma-predictor` se documentan en este archivo.
 
+## [0.1.1] - 2026-12-22
+
+### Agregado
+- Trazabilidad de fuentes (`status()` sin exponer tokens) en `StaticProvider`, `FileProvider`, `BanxicoSieProvider`, `InegiBieProvider` y `CompositeProvider`.
+- Soporte de `fetch(force_refresh=True)` para omitir caché TTL y reporte claro de errores HTTP/red/timeout.
+- `UMAPredictor.source_status()` y `refresh_data(force_refresh=...)` con resumen estructurado.
+- Endpoints opcionales `GET /sources` y `POST /sources/refresh` en el adaptador FastAPI.
+
 ## [0.1.0] - 2026-12-22
 
 ### Agregado

@@ -117,4 +117,12 @@ def create_uma_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return engine.backtest(cutoff_months=cutoffs).to_dict()
 
+    @router.get("/sources")
+    def uma_sources() -> dict[str, Any]:
+        return engine.source_status()
+
+    @router.post("/sources/refresh")
+    def uma_sources_refresh() -> dict[str, Any]:
+        return engine.refresh_data(force_refresh=True)
+
     return router

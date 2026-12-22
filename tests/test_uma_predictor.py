@@ -182,6 +182,30 @@ def test_loaders_and_providers_with_mock_and_cache(tmp_path: Path) -> None:
     comp = CompositeProvider([FailingProvider(), StaticProvider()])
     merged = comp.fetch()
     assert len(merged) == 131
+    assert comp.status()["configured"] is True
+
+    # Verificar force_refresh y reporte de error HTTP sin exponer token.
+    import urllib.error
+
+    bmx_err = BanxicoSieProvider(token="secret-xyz-1234", cache_path=bmx_cache, ttl_seconds=3600)
+    with patch.object(
+        bmx_err,
+        "_http_get_json",
+        side_effect=urllib.error.HTTPError("https://example.invalid", 401, "Unauthorized", {}, None),
+    ):
+        # Con force_refresh=True intenta red, registra error y cae al cache existente.
+        fallback_obs = bmx_err.fetch(force_refresh=True)
+        assert len(fallback_obs) == 2
+        st = bmx_err.status()
+        assert st["configured"] is True
+        assert "401" in (st["last_error"] or "")
+        assert "secret-xyz-1234" not in str(st)
+
+    pred = UMAPredictor(provider=comp)
+    s_status = pred.source_status()
+    assert s_status["total_observations"] == 131
+    ref = pred.refresh_data(force_refresh=True)
+    assert ref["latest_inpc_ym"] == "2026-11"
 
 
 def test_official_mode_and_payroll_impact() -> None:

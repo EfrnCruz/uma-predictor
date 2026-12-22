@@ -43,3 +43,11 @@ def test_fastapi_router_endpoints() -> None:
     r_bt = client.get("/api/uma-predictor/backtest?cutoff_months=1,6,10,11")
     assert r_bt.status_code == 200
     assert r_bt.json()["overall"]["n"] == 32
+
+    r_src = client.get("/api/uma-predictor/sources")
+    assert r_src.status_code == 200
+    assert r_src.json()["total_observations"] >= 131
+
+    r_ref = client.post("/api/uma-predictor/sources/refresh")
+    assert r_ref.status_code == 200
+    assert "sources" in r_ref.json()
