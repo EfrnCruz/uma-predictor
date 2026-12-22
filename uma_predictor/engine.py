@@ -1,0 +1,511 @@
+"""Motor principal portable UMAPredictor y simulador de impacto en nomina."""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Any, Sequence
+
+from .backtest import BacktestReport, backtest_uma
+from .data import (
+    ForecastDataset,
+    InpcObservation,
+    YearMonth,
+    default_dataset,
+    next_ym,
+    parse_ym,
+    ym_to_str,
+)
+from .law import (
+    OFFICIAL_UMA_HISTORY,
+    UmaValue,
+    compute_uma_from_inpc,
+    compute_uma_from_yoy,
+    r2,
+)
+from .linalg import Z_10, Z_90, mean
+from .models import (
+    ConsensusAnchorModel,
+    MonthlyInflationForecaster,
+    RegimeVolatilityModel,
+    RegimeVolatilityState,
+    RidgeMacroForecaster,
+    SeasonalARForecaster,
+)
+from .providers import DataProvider, StaticProvider
+
+
+@dataclass(frozen=True)
+class UMAEngineConfig:
+    ensemble_weights: dict[str, float] = field(
+        default_factory=lambda: {"seasonal_ar": 0.55, "ridge_macro": 0.45}
+    )
+    use_consensus_anchor: bool = True
+    z_low: float = Z_10
+    z_high: float = Z_90
+
+
+@dataclass(frozen=True)
+class UMAScenario:
+    label: str
+    percentile: str
+    yoy_pct: float
+    inpc_dec_estimated: float
+    uma_daily: float
+    uma_monthly: float
+    uma_annual: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PayrollImpactItem:
+    concept: str
+    category: str
+    formula: str
+    prev_mxn: float
+    next_mxn: float
+    delta_mxn: float
+    delta_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PayrollImpactSummary:
+    prev_uma_daily: float
+    next_uma_daily: float
+    delta_daily_mxn: float
+    delta_pct: float
+    items: list[PayrollImpactItem]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prev_uma_daily": self.prev_uma_daily,
+            "next_uma_daily": self.next_uma_daily,
+            "delta_daily_mxn": self.delta_daily_mxn,
+            "delta_pct": self.delta_pct,
+            "items": [i.to_dict() for i in self.items],
+        }
+
+
+def simulate_payroll_impact(
+    prev_uma_daily: float,
+    next_uma_daily: float,
+) -> PayrollImpactSummary:
+    """Calcula el impacto en topes IMSS y exenciones Art. 93 LISR al cambiar la UMA."""
+    prev_d = float(prev_uma_daily)
+    next_d = float(next_uma_daily)
+    prev_monthly = float(r2(prev_d * 30.4))
+    next_monthly = float(r2(next_d * 30.4))
+    prev_annual = float(r2(prev_monthly * 12))
+    next_annual = float(r2(next_monthly * 12))
+
+    specs = (
+        ("Tope SBC IMSS diario (25 UMAs)", "IMSS", "25 × UMA diaria", 25.0 * prev_d, 25.0 * next_d),
+        ("Tope SBC IMSS mensual (25 UMAs × 30.4)", "IMSS", "25 × UMA mensual", 25.0 * prev_monthly, 25.0 * next_monthly),
+        ("Exención Aguinaldo (30 UMAs)", "Art. 93 LISR", "30 × UMA diaria", 30.0 * prev_d, 30.0 * next_d),
+        ("Exención Prima Vacacional (15 UMAs)", "Art. 93 LISR", "15 × UMA diaria", 15.0 * prev_d, 15.0 * next_d),
+        ("Exención PTU (15 UMAs)", "Art. 93 LISR", "15 × UMA diaria", 15.0 * prev_d, 15.0 * next_d),
+        ("Exención Horas Extra / Prima Dom. (5 / 1 UMA)", "Art. 93 LISR", "5 × UMA diaria", 5.0 * prev_d, 5.0 * next_d),
+        ("Exención Previsión Social (1 UMA anual)", "Art. 93 LISR", "1 × UMA anual", prev_annual, next_annual),
+        ("Tope Previsión Social (7 UMAs anuales)", "Art. 93 LISR", "7 × UMA anual", 7.0 * prev_annual, 7.0 * next_annual),
+        ("Exención Indemnización (90 UMAs/año)", "Art. 93 LISR", "90 × UMA diaria", 90.0 * prev_d, 90.0 * next_d),
+    )
+
+    items: list[PayrollImpactItem] = []
+    for concept, category, formula, p_val, n_val in specs:
+        p_r = float(r2(p_val))
+        n_r = float(r2(n_val))
+        delta = float(r2(n_r - p_r))
+        dpct = round(((n_r / p_r) - 1.0) * 100.0, 2) if p_r > 0 else 0.0
+        items.append(PayrollImpactItem(concept, category, formula, p_r, n_r, delta, dpct))
+
+    return PayrollImpactSummary(
+        prev_uma_daily=float(r2(prev_d)),
+        next_uma_daily=float(r2(next_d)),
+        delta_daily_mxn=float(r2(next_d - prev_d)),
+        delta_pct=round(((next_d / prev_d) - 1.0) * 100.0, 2) if prev_d > 0 else 0.0,
+        items=items,
+    )
+
+
+@dataclass(frozen=True)
+class UMAPrediction:
+    target_year: int
+    mode: str  # "official" | "nowcast" | "forecast"
+    as_of: str | None
+    reference_year: int
+    prev_uma_daily: float
+    effective_from: str
+    effective_until: str
+    observed_months: int
+    forecast_months: int
+    consensus_yoy_pct: float | None
+    consensus_weight: float
+    regime: dict[str, Any]
+    model_breakdown: dict[str, dict[str, Any]]
+    feature_contributions_pct: dict[str, float]
+    scenarios: dict[str, UMAScenario]
+    payroll_impact: PayrollImpactSummary | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_year": self.target_year,
+            "mode": self.mode,
+            "as_of": self.as_of,
+            "reference_year": self.reference_year,
+            "prev_uma_daily": self.prev_uma_daily,
+            "effective_from": self.effective_from,
+            "effective_until": self.effective_until,
+            "observed_months": self.observed_months,
+            "forecast_months": self.forecast_months,
+            "consensus_yoy_pct": self.consensus_yoy_pct,
+            "consensus_weight": self.consensus_weight,
+            "regime": self.regime,
+            "model_breakdown": self.model_breakdown,
+            "feature_contributions_pct": self.feature_contributions_pct,
+            "scenarios": {k: v.to_dict() for k, v in self.scenarios.items()},
+            "payroll_impact": self.payroll_impact.to_dict() if self.payroll_impact else None,
+        }
+
+
+def _build_scenario(
+    label: str,
+    percentile: str,
+    prev_uma_daily: float,
+    inpc_prev_dec: float,
+    inpc_dec_est: float,
+    target_year: int,
+) -> UMAScenario:
+    uma: UmaValue = compute_uma_from_inpc(prev_uma_daily, inpc_prev_dec, inpc_dec_est, target_year)
+    return UMAScenario(
+        label=label,
+        percentile=percentile,
+        yoy_pct=float(uma.yoy_pct or 0.0),
+        inpc_dec_estimated=round(inpc_dec_est, 3),
+        uma_daily=uma.daily,
+        uma_monthly=uma.monthly,
+        uma_annual=uma.annual,
+    )
+
+
+class UMAPredictor:
+    """Fachada portable para predecir la UMA con nowcasting INPC + ensamble modular."""
+
+    def __init__(
+        self,
+        provider: DataProvider | None = None,
+        dataset: ForecastDataset | None = None,
+        config: UMAEngineConfig | None = None,
+    ) -> None:
+        self.config = config or UMAEngineConfig()
+        self.provider: DataProvider = provider or StaticProvider()
+        self._dataset: ForecastDataset = dataset.copy() if dataset is not None else default_dataset()
+        if dataset is None and provider is not None:
+            self.refresh_data()
+        self._forecasters: list[tuple[MonthlyInflationForecaster, float]] = [
+            (SeasonalARForecaster(), self.config.ensemble_weights.get("seasonal_ar", 0.55)),
+            (RidgeMacroForecaster(), self.config.ensemble_weights.get("ridge_macro", 0.45)),
+        ]
+
+    @property
+    def dataset(self) -> ForecastDataset:
+        return self._dataset
+
+    def refresh_data(self) -> int:
+        """Consulta al proveedor configurado y fusiona observaciones nuevas."""
+        obs = self.provider.fetch()
+        before = len(self._dataset.inpc)
+        self._dataset.merge_observations(obs)
+        return len(self._dataset.inpc) - before
+
+    def add_observations(self, obs: Sequence[InpcObservation]) -> None:
+        self._dataset.merge_observations(obs)
+
+    def register_forecaster(self, forecaster: MonthlyInflationForecaster, weight: float = 0.25) -> None:
+        """Permite conectar un modelo externo (ej. statsmodels, XGBoost, TabPFN)."""
+        if weight <= 0:
+            raise ValueError("El peso del forecaster debe ser positivo.")
+        self._forecasters.append((forecaster, float(weight)))
+
+    def _resolve_prev_uma_daily(self, target_year: int) -> float:
+        prev_year = target_year - 1
+        if prev_year in OFFICIAL_UMA_HISTORY:
+            return OFFICIAL_UMA_HISTORY[prev_year].daily
+        # Si se solicita un ano lejano fuera del historico oficial, encadena con el predictor.
+        latest_official_year = max(OFFICIAL_UMA_HISTORY)
+        if prev_year > latest_official_year:
+            chain = self.predict_horizon(latest_official_year + 1, years=prev_year - latest_official_year)
+            return chain[-1].scenarios["base"].uma_daily
+        return OFFICIAL_UMA_HISTORY[min(OFFICIAL_UMA_HISTORY)].daily
+
+    def _predict_single(
+        self,
+        target_year: int,
+        working_ds: ForecastDataset,
+        prev_uma_daily: float,
+        prev_dec_inpc_override: float | None = None,
+        as_of: YearMonth | None = None,
+        consensus_yoy_pct: float | None = None,
+        include_impact: bool = False,
+        force_model: bool = False,
+    ) -> tuple[UMAPrediction, float]:
+        ref_year = target_year - 1
+        base_year = target_year - 2
+
+        official = OFFICIAL_UMA_HISTORY.get(target_year)
+        # Devuelve valor oficial si existe y no se solicito un corte historico `as_of` previo a la publicacion.
+        if official is not None and not force_model and as_of is None:
+            yoy = float(official.yoy_pct or 0.0)
+            prev_dec_inpc = working_ds.get_inpc(base_year, 12) or 100.0
+            dec_inpc = working_ds.get_inpc(ref_year, 12) or round(prev_dec_inpc * (1.0 + yoy / 100.0), 3)
+            sc = UMAScenario(
+                label="Oficial INEGI",
+                percentile="Oficial",
+                yoy_pct=yoy,
+                inpc_dec_estimated=round(dec_inpc, 3),
+                uma_daily=official.daily,
+                uma_monthly=official.monthly,
+                uma_annual=official.annual,
+            )
+            pred = UMAPrediction(
+                target_year=target_year,
+                mode="official",
+                as_of=ym_to_str(working_ds.latest_ym()) if working_ds.latest_ym() else None,
+                reference_year=ref_year,
+                prev_uma_daily=prev_uma_daily,
+                effective_from=official.effective_from,
+                effective_until=official.effective_until,
+                observed_months=12,
+                forecast_months=0,
+                consensus_yoy_pct=None,
+                consensus_weight=0.0,
+                regime={"regime": "oficial", "shock_probability": 0.0},
+                model_breakdown={},
+                feature_contributions_pct={},
+                scenarios={"conservador": sc, "base": sc, "estresado": sc},
+                payroll_impact=simulate_payroll_impact(prev_uma_daily, official.daily) if include_impact else None,
+            )
+            return pred, dec_inpc
+
+        latest_ym = working_ds.latest_ym()
+        if latest_ym is None:
+            raise ValueError("El dataset INPC esta vacio.")
+
+        # Ajustar modelo de regimen GMM + volatilidad GARCH.
+        reg_model = RegimeVolatilityModel()
+        reg_state: RegimeVolatilityState = reg_model.fit(working_ds)
+
+        # Determinar meses observados y faltantes en ref_year (target_year - 1).
+        obs_months_in_ref = [m for m in working_ds.observed_months_in_year(ref_year) if m <= 12]
+        observed_count = len(obs_months_in_ref)
+        target_end: YearMonth = (ref_year, 12)
+
+        missing_months: list[YearMonth] = []
+        cursor = next_ym(latest_ym)
+        while cursor <= target_end:
+            missing_months.append(cursor)
+            cursor = next_ym(cursor)
+
+        # Determinar INPC base de diciembre de ref_year - 1.
+        if prev_dec_inpc_override is not None:
+            base_dec_inpc = float(prev_dec_inpc_override)
+        else:
+            existing_base = working_ds.get_inpc(base_year, 12)
+            if existing_base is not None:
+                base_dec_inpc = existing_base
+            else:
+                # Si estamos en un corte anterior a dic de base_year, tomamos el ultimo conocido.
+                base_dec_inpc = working_ds.get_inpc(latest_ym[0], latest_ym[1]) or 100.0
+
+        latest_inpc = working_ds.get_inpc(latest_ym[0], latest_ym[1]) or base_dec_inpc
+
+        # Ajustar y predecir con todos los forecasters registrados.
+        model_results = []
+        total_w = 0.0
+        for forecaster, weight in self._forecasters:
+            forecaster.fit(working_ds)
+            res = forecaster.forecast(missing_months, working_ds)
+            model_results.append((res, weight))
+            total_w += weight
+
+        ensemble_monthly_log: dict[YearMonth, float] = {}
+        for ym in missing_months:
+            ensemble_monthly_log[ym] = (
+                sum(res.monthly_log_returns.get(ym, 0.0033) * w for res, w in model_results) / total_w
+                if total_w > 0
+                else 0.0033
+            )
+
+        # Ancla opcional de consenso (p. ej. Encuesta Banxico).
+        consensus_w = 0.0
+        model_breakdown: dict[str, dict[str, Any]] = {}
+        feature_contribs: dict[str, float] = {}
+
+        for res, w in model_results:
+            m_sum_log = sum(res.monthly_log_returns.get(ym, 0.0) for ym in missing_months)
+            m_dec_est = latest_inpc * math.exp(m_sum_log)
+            m_yoy = ((m_dec_est / base_dec_inpc) - 1.0) * 100.0
+            m_uma = compute_uma_from_inpc(prev_uma_daily, base_dec_inpc, m_dec_est, target_year)
+            model_breakdown[res.model_name] = {
+                "weight": round(w / total_w, 4) if total_w > 0 else 0.0,
+                "yoy_pct": float(m_uma.yoy_pct or round(m_yoy, 2)),
+                "uma_daily": m_uma.daily,
+                "residual_std_pct": round(res.residual_std * 100.0, 4),
+            }
+            if res.feature_contributions:
+                feature_contribs = dict(res.feature_contributions)
+
+        if self.config.use_consensus_anchor and consensus_yoy_pct is not None and missing_months:
+            consensus_w = ConsensusAnchorModel.adaptive_weight(observed_count)
+            anchor_map = ConsensusAnchorModel.implied_monthly_returns(
+                consensus_yoy_pct=float(consensus_yoy_pct),
+                target_year_prev_dec_inpc=base_dec_inpc,
+                latest_observed_inpc=latest_inpc,
+                missing_months=missing_months,
+                dataset=working_ds,
+            )
+            for ym in missing_months:
+                ensemble_monthly_log[ym] = (
+                    (1.0 - consensus_w) * ensemble_monthly_log[ym]
+                    + consensus_w * anchor_map.get(ym, ensemble_monthly_log[ym])
+                )
+            c_uma = compute_uma_from_yoy(prev_uma_daily, float(consensus_yoy_pct) / 100.0, target_year)
+            model_breakdown["consensus_anchor"] = {
+                "weight": round(consensus_w, 4),
+                "yoy_pct": float(c_uma.yoy_pct or round(float(consensus_yoy_pct), 2)),
+                "uma_daily": c_uma.daily,
+                "residual_std_pct": 0.0,
+            }
+
+        # Acumular log-retornos faltantes hasta diciembre de target_year - 1.
+        cum_log_missing = sum(ensemble_monthly_log.get(ym, 0.0) for ym in missing_months)
+        dec_est_base = latest_inpc * math.exp(cum_log_missing)
+
+        # Desviacion estandar acumulada GARCH + dispersion entre modelos.
+        sigma_garch = reg_model.cumulative_log_std(len(missing_months))
+        if len(model_results) > 1 and missing_months:
+            model_sums = [sum(res.monthly_log_returns.get(ym, 0.0) for ym in missing_months) for res, _ in model_results]
+            mu_s = mean(model_sums)
+            model_disp = math.sqrt(mean([(v - mu_s) ** 2 for v in model_sums]))
+        else:
+            model_disp = 0.0
+        total_sigma = math.sqrt(sigma_garch * sigma_garch + model_disp * model_disp)
+
+        # Asegurar monotonicidad P10 <= P50 <= P90 incluso si solo falta 1 mes.
+        dec_est_low = dec_est_base * math.exp(self.config.z_low * total_sigma)
+        dec_est_high = dec_est_base * math.exp(self.config.z_high * total_sigma)
+
+        sc_low = _build_scenario("Conservador (P10)", "P10", prev_uma_daily, base_dec_inpc, dec_est_low, target_year)
+        sc_base = _build_scenario("Base (P50)", "P50", prev_uma_daily, base_dec_inpc, dec_est_base, target_year)
+        sc_high = _build_scenario("Estresado (P90)", "P90", prev_uma_daily, base_dec_inpc, dec_est_high, target_year)
+
+        mode = "nowcast" if observed_count > 0 else "forecast"
+        pred = UMAPrediction(
+            target_year=target_year,
+            mode=mode,
+            as_of=ym_to_str(as_of if as_of is not None else latest_ym),
+            reference_year=ref_year,
+            prev_uma_daily=float(r2(prev_uma_daily)),
+            effective_from=f"{target_year}-02-01",
+            effective_until=f"{target_year + 1}-01-31",
+            observed_months=observed_count,
+            forecast_months=len(missing_months),
+            consensus_yoy_pct=float(consensus_yoy_pct) if consensus_yoy_pct is not None else None,
+            consensus_weight=round(consensus_w, 4),
+            regime=reg_state.to_dict(),
+            model_breakdown=model_breakdown,
+            feature_contributions_pct=feature_contribs,
+            scenarios={
+                "conservador": sc_low,
+                "base": sc_base,
+                "estresado": sc_high,
+            },
+            payroll_impact=simulate_payroll_impact(prev_uma_daily, sc_base.uma_daily) if include_impact else None,
+        )
+        return pred, dec_est_base
+
+    def predict_year(
+        self,
+        target_year: int,
+        as_of: str | YearMonth | None = None,
+        consensus_yoy_pct: float | None = None,
+        include_impact: bool = False,
+        extra_observations: Sequence[InpcObservation] | None = None,
+    ) -> UMAPrediction:
+        """Predice la UMA de un ejercicio especifico (oficial, nowcast o forecast)."""
+        ds = self._dataset.copy()
+        if extra_observations:
+            ds.merge_observations(extra_observations)
+        cutoff = parse_ym(as_of) if as_of is not None else None
+        force_model = cutoff is not None
+        if cutoff is not None:
+            ds = ds.truncate(cutoff)
+        prev_uma = self._resolve_prev_uma_daily(target_year)
+        pred, _ = self._predict_single(
+            target_year=target_year,
+            working_ds=ds,
+            prev_uma_daily=prev_uma,
+            as_of=cutoff,
+            consensus_yoy_pct=consensus_yoy_pct,
+            include_impact=include_impact,
+            force_model=force_model,
+        )
+        return pred
+
+    def predict_horizon(
+        self,
+        start_year: int,
+        years: int = 3,
+        consensus_yoy_pct: float | None = None,
+        include_impact: bool = False,
+        as_of: str | YearMonth | None = None,
+        extra_observations: Sequence[InpcObservation] | None = None,
+    ) -> list[UMAPrediction]:
+        """Proyecta multiples ejercicios consecutivos encadenando INPC y UMA base."""
+        n_years = max(1, min(10, int(years)))
+        ds = self._dataset.copy()
+        if extra_observations:
+            ds.merge_observations(extra_observations)
+        cutoff = parse_ym(as_of) if as_of is not None else None
+        if cutoff is not None:
+            ds = ds.truncate(cutoff)
+
+        results: list[UMAPrediction] = []
+        prev_uma = (
+            OFFICIAL_UMA_HISTORY[start_year - 1].daily
+            if (start_year - 1) in OFFICIAL_UMA_HISTORY
+            else self._resolve_prev_uma_daily(start_year)
+        )
+        prev_dec_est: float | None = ds.get_inpc(start_year - 2, 12)
+
+        for idx in range(n_years):
+            yr = start_year + idx
+            # Solo aplicamos el ancla de consenso al primer ano proyectado.
+            cons = consensus_yoy_pct if idx == 0 else None
+            pred, dec_est = self._predict_single(
+                target_year=yr,
+                working_ds=ds,
+                prev_uma_daily=prev_uma,
+                prev_dec_inpc_override=prev_dec_est if idx > 0 else None,
+                as_of=cutoff,
+                consensus_yoy_pct=cons,
+                include_impact=include_impact,
+                force_model=cutoff is not None or idx > 0,
+            )
+            results.append(pred)
+            prev_uma = pred.scenarios["base"].uma_daily
+            prev_dec_est = dec_est
+            # Propagar ligeramente la trayectoria base al dataset? No: mantenemos el dataset real
+            # para que `forecast_months` y la varianza GARCH crezcan correctamente con el horizonte.
+
+        return results
+
+    def backtest(
+        self,
+        years: Sequence[int] | None = None,
+        cutoff_months: Sequence[int] = (1, 6, 10, 11),
+    ) -> BacktestReport:
+        return backtest_uma(self, years=years, cutoff_months=cutoff_months)

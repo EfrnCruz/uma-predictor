@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uma-predictor"
+version = "0.1.0"
+description = "Motor Python portable (cero dependencias obligatorias) para predecir la UMA en Mexico mediante nowcasting INPC, ensamble econometrico y Art. 4 Ley UMA."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "EfrnCruz" }]
+keywords = [
+    "uma",
+    "inpc",
+    "mexico",
+    "inegi",
+    "banxico",
+    "nomina",
+    "imss",
+    "lisr",
+    "forecasting",
+    "nowcasting",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Accounting",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+fastapi = [
+    "fastapi>=0.115",
+    "pydantic>=2.7",
+]
+dev = [
+    "pytest>=8",
+]
+
+[project.urls]
+Homepage = "https://github.com/EfrnCruz/uma-predictor"
+Repository = "https://github.com/EfrnCruz/uma-predictor"
+Issues = "https://github.com/EfrnCruz/uma-predictor/issues"
+
+[project.scripts]
+uma-predict = "uma_predictor.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["uma_predictor*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Instalar core sin dependencias externas + pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Probar core (cero dependencias) y CLI
+        run: |
+          pytest
+          uma-predict predict --year 2027 --json > /dev/null
+          uma-predict backtest
+          python examples/quickstart.py
+
+      - name: Probar adaptador opcional FastAPI
+        run: |
+          pip install -e ".[fastapi,dev]" httpx
+          pytest tests/test_fastapi_adapter.py
