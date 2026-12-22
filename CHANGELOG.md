@@ -2,6 +2,18 @@
 
 Todos los cambios relevantes de `uma-predictor` se documentan en este archivo.
 
+## [0.2.0] - 2026-12-22
+
+### Agregado
+- Serie histórica oficial integrada ampliada a **311 meses (`2001-01` a `2026-11`)** con desglose **General (`SP1`)**, **Subyacente (`SP74625`)** y **No Subyacente (`SP74630`)** en `_builtin_history.py`.
+- **`CoreNonCoreForecaster`**: pronostica por separado el componente subyacente (AR(3) persistente) y no subyacente (AR(1) estacional) y recombina con peso efectivo estimado dinámicamente.
+- **`BiweeklyNowcastAdjuster`**: integra automáticamente la **1.ª quincena del INPC (`SP8664`)** cuando está publicada, reduciendo la varianza del mes en curso.
+- **`BanxicoSieProvider` multi-serie (`ProviderBundle`)**: descarga en lote `SP1`, `SP74625`, `SP74630`, `SR14139` (mediana encuesta cierre año `t`), `SR14146` (cierre año `t+1`), `SF61745` (tasa objetivo), `SF43718` (tipo de cambio FIX) y `SP8664` (INPC quincenal).
+- **`RidgeMacroForecaster` mejorado**: incorpora inflación subyacente anual rezagada, variación cambiaria FIX (`2m`/`6m`) y tasa objetivo Banxico cuando existen datos macro suficientes.
+- **`ConformalCalibration`**: cuantiles asimétricos P10/P90 calibrados sobre residuales estandarizados históricos *walk-forward*.
+- Pesos dinámicos por horizonte (`1–3m`, `4–12m`, `>12m`) y amortiguamiento exponencial multi-año hacia meta de equilibrio (`3.5%`).
+- Auto-consenso desde la Encuesta de Especialistas de Banxico (`SR14139`/`SR14146`) con trazabilidad `consensus_source`.
+
 ## [0.1.1] - 2026-12-22
 
 ### Agregado

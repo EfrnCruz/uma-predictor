@@ -14,10 +14,12 @@ from uma_predictor import (
     BUILTIN_INPC_MONTHLY,
     OFFICIAL_UMA_HISTORY,
     BanxicoSieProvider,
+    BiweeklyObservation,
     CompositeProvider,
     ForecasterResult,
     InegiBieProvider,
     InpcObservation,
+    MacroObservation,
     StaticProvider,
     UMAPredictor,
     backtest_uma,
@@ -55,9 +57,10 @@ def test_official_law_formula_matches_all_10_historical_jumps() -> None:
 
 
 def test_builtin_inpc_completeness_and_effective_year() -> None:
-    assert len(BUILTIN_INPC_MONTHLY) == 131  # 2016-01 a 2026-11
+    assert len(BUILTIN_INPC_MONTHLY) == 311  # 2001-01 a 2026-11
     ds = default_dataset()
     assert ds.latest_ym() == (2026, 11)
+    assert ds.has_core_split() is True
     assert float(compute_yoy_rate(ds.get_inpc(2024, 12), ds.get_inpc(2025, 12))) == pytest.approx(0.0369)
     assert effective_uma_year_for_date(date(2026, 1, 31)) == 2025
     assert effective_uma_year_for_date(date(2026, 2, 1)) == 2026
@@ -76,7 +79,8 @@ def test_nowcast_2027_structure_and_reasonable_range() -> None:
     assert p10 <= p50 <= p90
     assert 119.0 <= p50 <= 126.0
     assert pred.regime["regime"] in ("anclado", "choque")
-    assert set(pred.model_breakdown.keys()) >= {"seasonal_ar", "ridge_macro"}
+    assert set(pred.model_breakdown.keys()) >= {"core_noncore", "seasonal_ar", "ridge_macro"}
+    assert "low" in pred.conformal_z and "high" in pred.conformal_z
     assert len(pred.feature_contributions_pct) > 0
     assert pred.payroll_impact is not None
     assert len(pred.payroll_impact.items) >= 8
@@ -161,11 +165,11 @@ def test_loaders_and_providers_with_mock_and_cache(tmp_path: Path) -> None:
     with patch.object(bmx, "_http_get_json", return_value=bmx_payload) as mock_get:
         fetched = bmx.fetch()
         assert len(fetched) == 2
-        assert mock_get.call_count == 1
-        # Segunda llamada debe leer de cache sin tocar red.
+        # Lote mensual + lote macro/quincenal = 2 llamadas; segunda lectura sale de cache.
+        assert mock_get.call_count == 2
         fetched_cached = bmx.fetch()
         assert len(fetched_cached) == 2
-        assert mock_get.call_count == 1
+        assert mock_get.call_count == 2
 
     inegi = InegiBieProvider(token="fake-token")
     inegi_obs = inegi.parse_response(
@@ -181,7 +185,7 @@ def test_loaders_and_providers_with_mock_and_cache(tmp_path: Path) -> None:
 
     comp = CompositeProvider([FailingProvider(), StaticProvider()])
     merged = comp.fetch()
-    assert len(merged) == 131
+    assert len(merged) == 311
     assert comp.status()["configured"] is True
 
     # Verificar force_refresh y reporte de error HTTP sin exponer token.
@@ -193,7 +197,6 @@ def test_loaders_and_providers_with_mock_and_cache(tmp_path: Path) -> None:
         "_http_get_json",
         side_effect=urllib.error.HTTPError("https://example.invalid", 401, "Unauthorized", {}, None),
     ):
-        # Con force_refresh=True intenta red, registra error y cae al cache existente.
         fallback_obs = bmx_err.fetch(force_refresh=True)
         assert len(fallback_obs) == 2
         st = bmx_err.status()
@@ -203,9 +206,32 @@ def test_loaders_and_providers_with_mock_and_cache(tmp_path: Path) -> None:
 
     pred = UMAPredictor(provider=comp)
     s_status = pred.source_status()
-    assert s_status["total_observations"] == 131
+    assert s_status["total_observations"] == 311
+    assert s_status["has_core_split"] is True
     ref = pred.refresh_data(force_refresh=True)
     assert ref["latest_inpc_ym"] == "2026-11"
+
+
+def test_biweekly_nowcast_and_auto_consensus_survey() -> None:
+    ds = default_dataset()
+    # Inyectar 1a quincena de dic-2026 y encuesta Banxico simulada.
+    ds.merge_biweekly([
+        BiweeklyObservation(year=2025, month=12, fortnight=1, value=142.85),
+        BiweeklyObservation(year=2025, month=12, fortnight=2, value=143.23),
+        BiweeklyObservation(year=2026, month=12, fortnight=1, value=148.55),
+    ])
+    ds.merge_macro([
+        MacroObservation(year=2026, month=12, consensus_yoy_dec=4.01, consensus_yoy_next_year=3.87)
+    ])
+    p_base = UMAPredictor().predict_year(2027)
+    p_biw = UMAPredictor(dataset=ds).predict_year(2027)
+    assert p_biw.biweekly_used is True
+    assert p_biw.consensus_source == "banxico_survey_SR14139"
+    assert p_biw.consensus_yoy_pct == pytest.approx(4.01)
+    # La 1a quincena reduce el ancho de banda respecto al nowcast solo mensual.
+    w_base = p_base.scenarios["estresado"].uma_daily - p_base.scenarios["conservador"].uma_daily
+    w_biw = p_biw.scenarios["estresado"].uma_daily - p_biw.scenarios["conservador"].uma_daily
+    assert w_biw < w_base
 
 
 def test_official_mode_and_payroll_impact() -> None:

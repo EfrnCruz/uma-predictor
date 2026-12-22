@@ -5,11 +5,12 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib)-176e60.svg)](pyproject.toml)
 
-Biblioteca Python sin dependencias externas obligatorias para proyectar la **Unidad de Medida y Actualización (UMA)** en México mediante *nowcasting* del Índice Nacional de Precios al Consumidor (INPC), un ensamble econométrico explicable y la aplicación determinística del **Artículo 4 de la Ley para Determinar el Valor de la UMA**.
+Biblioteca Python sin dependencias externas obligatorias para proyectar la **Unidad de Medida y Actualización (UMA)** en México mediante *nowcasting* del Índice Nacional de Precios al Consumidor (INPC), descomposición subyacente/no subyacente, covariables macroeconómicas opcionales, calibración *Conformal* y aplicación determinística del **Artículo 4 de la Ley para Determinar el Valor de la UMA**.
 
 * **Cero dependencias obligatorias:** núcleo implementado únicamente con la biblioteca estándar de Python (`>= 3.11`).
 * **Precisión normativa:** aritmética decimal (`ROUND_HALF_UP`) validada al centavo frente al histórico oficial 2016–2026 del INEGI.
-* **Offline por defecto:** incluye la serie mensual oficial del INPC (`2016-01` a `2026-11`) y admite conectores opcionales a Banxico SIE, INEGI BIE o archivos CSV/JSON.
+* **Histórico integrado ampliado (2001–2026):** 311 meses oficiales de INPC general (`SP1`), subyacente (`SP74625`) y no subyacente (`SP74630`), sin requerir red ni credenciales.
+* **Conector multi-serie Banxico SIE:** sincroniza en lote inflación general/subyacente/no subyacente, INPC quincenal (`SP8664`), tasa objetivo (`SF61745`), tipo de cambio FIX (`SF43718`) y mediana de la Encuesta de Especialistas (`SR14139` / `SR14146`).
 * **Integración modular:** API Python, interfaz de línea de comandos (`uma-predict`) y adaptador opcional para FastAPI.
 
 ---
@@ -28,28 +29,32 @@ $$
 \text{UMA}_{\text{mensual}} = \mathrm{round}_2\left(\text{UMA}_{\text{diaria}} \times 30.4\right) \qquad \text{UMA}_{\text{anual}} = \mathrm{round}_2\left(\text{UMA}_{\text{mensual}} \times 12\right)
 $$
 
-En consecuencia, el motor desacopla el problema en dos etapas:
+El motor desacopla el cálculo en dos etapas:
 
-1. **Pronóstico del INPC faltante:** estima únicamente los log-retornos mensuales pendientes hasta diciembre del año inmediato anterior (*nowcasting* intra-anual o proyección multi-ejercicio).
+1. **Pronóstico del INPC faltante:** estima únicamente los log-retornos mensuales pendientes hasta diciembre del año inmediato anterior (*nowcasting* intra-anual con ajuste opcional por primera quincena, o proyección multi-ejercicio).
 2. **Capa legal determinística:** convierte el INPC estimado de diciembre en valores diario, mensual y anual de la UMA conforme a las reglas de redondeo de la ley.
 
 ---
 
-## Arquitectura y modelos
+## Arquitectura y modelos (`v0.2.0`)
 
 ```mermaid
 flowchart LR
-    A["Fuentes INPC\n(Integrada / CSV / JSON /\nBanxico SIE / INEGI BIE)"] --> B["ForecastDataset\n(corte temporal estricto)"]
-    B --> C1["SeasonalARForecaster\n(AR(3) estacional)"]
-    B --> C2["RidgeMacroForecaster\n(Ridge + contribuciones)"]
-    B --> C3["Forecasters externos\n(protocolo plug-in)"]
-    B --> D["RegimeVolatilityModel\n(GMM/EM + GARCH(1,1))"]
-    E["Expectativa anual\n(opcional)"] --> F["ConsensusAnchorModel\n(peso adaptativo)"]
-    C1 --> G["Ensamble ponderado\nINPC diciembre"]
+    A["Fuentes oficiales\n(Integrada 2001-2026 / CSV / JSON /\nBanxico SIE multi-serie / INEGI BIE)"] --> B["ForecastDataset\n(INPC + Macro + Quincenal)"]
+    B --> C1["CoreNonCoreForecaster\n(Subyacente + No Subyacente)"]
+    B --> C2["SeasonalARForecaster\n(AR(3) estacional)"]
+    B --> C3["RidgeMacroForecaster\n(Ridge + FIX / Tasa / Core)"]
+    B --> C4["Forecasters externos\n(protocolo plug-in)"]
+    B --> Q["BiweeklyNowcastAdjuster\n(1a quincena SP8664)"]
+    B --> D["RegimeVolatilityModel\n(GMM/EM + GARCH(1,1) +\nConformal P10/P90)"]
+    E["Encuesta Banxico\n(SR14139 / SR14146)"] --> F["ConsensusAnchorModel\n(peso adaptativo)"]
+    C1 --> G["Ensamble ponderado\npor horizonte"]
     C2 --> G
     C3 --> G
+    C4 --> G
+    Q --> G
     F --> G
-    D --> H["Bandas P10 / P50 / P90"]
+    D --> H["Bandas asimétricas\nP10 / P50 / P90"]
     G --> I["Capa legal Art. 4\n(Decimal ROUND_HALF_UP)"]
     H --> I
     I --> J["Escenarios UMA\n+ impacto IMSS / Art. 93 LISR"]
@@ -57,10 +62,12 @@ flowchart LR
 
 | Componente | Descripción técnica |
 | :--- | :--- |
-| `SeasonalARForecaster` | Modelo AR(3) sobre log-retornos mensuales desestacionalizados con suavizado bayesiano por mes calendario y acotamiento de estabilidad. |
-| `RidgeMacroForecaster` | Regresión Ridge con estandarización interna, selección temporal de `λ` y desglose aditivo de contribuciones por variable (rezagos, media móvil trimestral, inercia anual, armónicos estacionales y covariables macro opcionales). |
-| `RegimeVolatilityModel` | Mezcla gaussiana (GMM) de 2 componentes estimada vía EM (`anclado` / `choque`) junto con recursión GARCH(1,1) para calcular los percentiles P10 (*conservador*), P50 (*base*) y P90 (*estresado*). |
-| `ConsensusAnchorModel` | Incorpora opcionalmente una expectativa externa de inflación anual (p. ej. mediana de encuestas de especialistas) con un peso adaptativo que decrece conforme avanza el año observado. |
+| `CoreNonCoreForecaster` | Pronostica por separado el componente subyacente (AR(3) persistente) y el no subyacente (AR(1) estacional con reversión rápida) y los recombina con ponderador efectivo estimado sobre los últimos 60 meses. |
+| `SeasonalARForecaster` | Modelo AR(3) sobre log-retornos mensuales del INPC general desestacionalizados con ponderación exponencial por recencia y amortiguamiento multi-año hacia equilibrio (`3.5%`). |
+| `RidgeMacroForecaster` | Regresión Ridge con estandarización interna, selección temporal de `λ` y contribuciones aditivas explicables. Incorpora inflación subyacente anual rezagada, variación cambiaria FIX (`2m`/`6m`) y tasa objetivo Banxico cuando existen datos macro suficientes. |
+| `BiweeklyNowcastAdjuster` | Si el primer mes pendiente ya cuenta con la 1.ª quincena publicada (`SP8664`), estima la 2.ª quincena con el cociente estacional histórico del mismo mes y reduce la varianza de ese mes en el intervalo predictivo. |
+| `RegimeVolatilityModel` | Mezcla gaussiana (GMM) de 2 componentes estimada vía EM (`anclado` / `choque`), recursión GARCH(1,1) y cuantiles asimétricos calibrados con *Conformal Prediction* sobre residuales estandarizados. |
+| `ConsensusAnchorModel` | Incorpora automáticamente la mediana de la Encuesta de Especialistas de Banxico (`SR14139` / `SR14146`) o un valor manual externo, con peso adaptativo decreciente según meses observados. |
 | `simulate_payroll_impact` | Calcula la variación absoluta y porcentual en el tope diario/mensual SBC IMSS (25 UMAs) y en exenciones de la LISR (Art. 93: aguinaldo, prima vacacional, PTU, horas extra, prima dominical, previsión social 1/7 UMAs anuales e indemnización). |
 
 ---
@@ -116,7 +123,18 @@ for p in horizon:
 
 ### Proveedores en vivo con caché TTL y respaldo offline
 
-`CompositeProvider` fusiona múltiples fuentes en orden de prioridad. En caso de ausencia de tokens, fallo de red o respuesta HTTP de error, mantiene respaldo automático sobre la serie local y expone el diagnóstico mediante `source_status()`.
+`BanxicoSieProvider` descarga en lote las series oficiales del Sistema de Información Económica:
+
+| Serie | Contenido |
+| :--- | :--- |
+| `SP1` | INPC general mensual |
+| `SP74625` | INPC subyacente mensual |
+| `SP74630` | INPC no subyacente mensual |
+| `SP8664` | INPC general quincenal |
+| `SF61745` | Tasa objetivo Banxico (cierre mensual) |
+| `SF43718` | Tipo de cambio FIX USD/MXN (promedio mensual) |
+| `SR14139` | Mediana de expectativa de inflación general al cierre del año en curso (`t`) |
+| `SR14146` | Mediana de expectativa de inflación general al cierre del siguiente año (`t+1`) |
 
 ```python
 from uma_predictor import (
@@ -128,18 +146,17 @@ from uma_predictor import (
 )
 
 provider = CompositeProvider([
-    BanxicoSieProvider(cache_path="cache/banxico_sp1.json"),  # lee BANXICO_TOKEN
-    InegiBieProvider(cache_path="cache/inegi_910392.json"),   # lee INEGI_TOKEN
-    StaticProvider(),                                         # serie oficial integrada
+    BanxicoSieProvider(cache_path="cache/banxico_bundle.json"),  # lee BANXICO_TOKEN
+    InegiBieProvider(cache_path="cache/inegi_910392.json"),      # lee INEGI_TOKEN
+    StaticProvider(),                                            # serie oficial integrada 2001-2026
 ])
 predictor = UMAPredictor(provider=provider)
 
-# Actualización forzada omitiendo el TTL de caché
 summary = predictor.refresh_data(force_refresh=True)
 status = predictor.source_status()
 ```
 
-Para series almacenadas en archivos locales (CSV o JSON con columnas `periodo,value` o `year,month,value`), está disponible `FileProvider("inpc.csv")`.
+Para series almacenadas en archivos locales (CSV o JSON con columnas `periodo,value` o `year,month,value`, más `core_value` y `non_core_value` opcionales), está disponible `FileProvider("inpc.csv")`.
 
 ### Extensión con modelos externos
 
@@ -169,7 +186,7 @@ predictor.register_forecaster(ExternalModel(), weight=0.30)
 
 ## Adaptador FastAPI
 
-El submodulo `uma_predictor.adapters.fastapi` importa `fastapi` y `pydantic` de forma diferida para mantener el núcleo libre de dependencias:
+El submódulo `uma_predictor.adapters.fastapi` importa `fastapi` y `pydantic` de forma diferida para mantener el núcleo libre de dependencias:
 
 ```python
 from fastapi import FastAPI
@@ -185,7 +202,7 @@ app.include_router(create_uma_router(prefix="/api/uma-predictor"))
 | `GET` | `/predict/{year}` | Predicción puntual o multi-año (`horizon`, `consensus_yoy_pct`, `as_of`, `include_impact`). |
 | `POST` | `/predict` | Predicción *stateless* con observaciones `extra_inpc` opcionales en el cuerpo JSON. |
 | `GET` | `/backtest` | Evaluación *walk-forward* (`cutoff_months`, por defecto `1,6,10,11`). |
-| `GET` | `/sources` | Estado de los proveedores de INPC (sin exponer tokens). |
+| `GET` | `/sources` | Estado de proveedores, series macro/quincenal y encuesta Banxico vigente (sin exponer tokens). |
 | `POST` | `/sources/refresh` | Sincronización forzada de las fuentes configuradas (`force_refresh=True`). |
 
 Ejemplos completos disponibles en [`examples/quickstart.py`](examples/quickstart.py) y [`examples/fastapi_app.py`](examples/fastapi_app.py).
@@ -195,8 +212,8 @@ Ejemplos completos disponibles en [`examples/quickstart.py`](examples/quickstart
 ## Interfaz de línea de comandos (CLI)
 
 ```bash
-# Pronóstico 2027-2028 con impacto en nómina
-uma-predict predict --year 2027 --horizon 2 --impact
+# Pronóstico 2027-2029 con impacto en nómina
+uma-predict predict --year 2027 --horizon 3 --impact
 
 # Salida estructurada en JSON con ancla de consenso
 uma-predict predict --year 2027 --consensus 3.8 --json
@@ -208,7 +225,7 @@ uma-predict backtest --cutoffs 1,6,10,11
 uma-predict history
 
 # Comparativa de impacto entre dos valores de UMA
-uma-predict impact --prev 117.31 --next 122.17
+uma-predict impact --prev 117.31 --next 122.12
 ```
 
 También ejecutable mediante `python -m uma_predictor <subcomando>`.
@@ -217,17 +234,17 @@ También ejecutable mediante `python -m uma_predictor <subcomando>`.
 
 ## Validación histórica (*Walk-Forward*, 2019–2026)
 
-La evaluación trunca estrictamente el conjunto de datos en `(Y-1, m)` antes de entrenar el ensamble y estimar GMM/GARCH para cada ejercicio objetivo `Y` y mes de corte `m`, evitando fuga de información futura.
+La evaluación trunca estrictamente `inpc`, `macro` y `biweekly` en `(Y-1, m)` antes de entrenar el ensamble y estimar GMM/GARCH y cuantiles *Conformal* para cada ejercicio objetivo `Y` y mes de corte `m`, evitando fuga de información futura.
 
 | Mes de corte (`Y-1`) | N | MAE (MXN) | RMSE (MXN) | Error máx. | Sesgo | Cobertura P10–P90 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Enero (mes 1) | 8 | \$1.288 | \$1.557 | \$2.80 | -\$0.045 | 75.0% |
-| Junio (mes 6) | 8 | \$0.606 | \$0.715 | \$1.15 | -\$0.069 | 87.5% |
-| Octubre (mes 10) | 8 | \$0.338 | \$0.383 | \$0.74 | +\$0.015 | 87.5% |
-| Noviembre (mes 11) | 8 | \$0.135 | \$0.181 | \$0.35 | +\$0.080 | 100.0% |
-| **Global** | **32** | **\$0.592** | **\$0.883** | **\$2.80** | **-\$0.005** | **87.5%** |
+| Enero (mes 1) | 8 | \$1.177 | \$1.488 | \$2.79 | -\$0.302 | 75.0% |
+| Junio (mes 6) | 8 | \$0.588 | \$0.662 | \$1.19 | +\$0.205 | 87.5% |
+| Octubre (mes 10) | 8 | \$0.333 | \$0.376 | \$0.73 | +\$0.092 | 87.5% |
+| Noviembre (mes 11) | 8 | \$0.145 | \$0.169 | \$0.27 | +\$0.028 | 100.0% |
+| **Global** | **32** | **\$0.561** | **\$0.840** | **\$2.79** | **+\$0.006** | **87.5%** |
 
-El conjunto de evaluación incluye el episodio inflacionario 2021–2022. En corte noviembre, el error medio absoluto es de **\$0.135 MXN** y la cobertura empírica supera el intervalo nominal del 80%.
+*(Resultados offline sobre la serie integrada 2001–2026. Respecto a `v0.1.1`, el MAE global se redujo de \$0.592 a \$0.561 MXN, el RMSE global de \$0.883 a \$0.840 MXN y el error máximo en corte noviembre bajó de \$0.35 a \$0.27 MXN.)*
 
 ---
 
@@ -247,7 +264,7 @@ El conjunto de evaluación incluye el episodio inflacionario 2021–2022. En cor
 | 2017 | \$75.49 | \$2,294.90 | \$27,538.80 | +3.36% |
 | 2016 | \$73.04 | \$2,220.42 | \$26,645.04 | Base |
 
-La serie mensual integrada del INPC (`2016-01` a `2026-11`, base segunda quincena de julio de 2018 = 100) se almacena en [`uma_predictor/data.py`](uma_predictor/data.py).
+La serie mensual integrada del INPC (`2001-01` a `2026-11`, base segunda quincena de julio de 2018 = 100) se almacena en [`uma_predictor/_builtin_history.py`](uma_predictor/_builtin_history.py).
 
 ---
 

@@ -6,6 +6,7 @@ from typing import Sequence
 from .backtest import BacktestCutoffMetrics, BacktestReport, BacktestRow, backtest_uma
 from .data import (
     BUILTIN_INPC_MONTHLY,
+    BiweeklyObservation,
     ForecastDataset,
     InpcObservation,
     MacroObservation,
@@ -33,7 +34,9 @@ from .law import (
     get_official_uma,
 )
 from .models import (
+    BiweeklyNowcastAdjuster,
     ConsensusAnchorModel,
+    CoreNonCoreForecaster,
     ForecasterResult,
     MonthlyInflationForecaster,
     RegimeVolatilityModel,
@@ -47,10 +50,11 @@ from .providers import (
     DataProvider,
     FileProvider,
     InegiBieProvider,
+    ProviderBundle,
     StaticProvider,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 
 def predict_uma(
@@ -85,11 +89,13 @@ __all__ = [
     "get_official_history",
     "BUILTIN_INPC_MONTHLY",
     "InpcObservation",
+    "BiweeklyObservation",
     "MacroObservation",
     "ForecastDataset",
     "default_dataset",
     "load_inpc_csv",
     "load_inpc_json",
+    "ProviderBundle",
     "DataProvider",
     "StaticProvider",
     "FileProvider",
@@ -99,7 +105,9 @@ __all__ = [
     "ForecasterResult",
     "MonthlyInflationForecaster",
     "SeasonalARForecaster",
+    "CoreNonCoreForecaster",
     "RidgeMacroForecaster",
+    "BiweeklyNowcastAdjuster",
     "RegimeVolatilityModel",
     "RegimeVolatilityState",
     "ConsensusAnchorModel",

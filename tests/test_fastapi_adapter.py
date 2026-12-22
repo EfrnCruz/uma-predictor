@@ -46,7 +46,7 @@ def test_fastapi_router_endpoints() -> None:
 
     r_src = client.get("/api/uma-predictor/sources")
     assert r_src.status_code == 200
-    assert r_src.json()["total_observations"] >= 131
+    assert r_src.json()["total_observations"] >= 311
 
     r_ref = client.post("/api/uma-predictor/sources/refresh")
     assert r_ref.status_code == 200
