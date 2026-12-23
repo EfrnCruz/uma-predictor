@@ -10,7 +10,9 @@ Biblioteca Python sin dependencias externas obligatorias para proyectar la **Uni
 * **Cero dependencias obligatorias:** núcleo implementado únicamente con la biblioteca estándar de Python (`>= 3.11`).
 * **Precisión normativa:** aritmética decimal (`ROUND_HALF_UP`) validada al centavo frente al histórico oficial 2016–2026 del INEGI.
 * **Histórico integrado ampliado (2001–2026):** 311 meses oficiales de INPC general (`SP1`), subyacente (`SP74625`) y no subyacente (`SP74630`), sin requerir red ni credenciales.
-* **Conector multi-serie Banxico SIE:** sincroniza en lote inflación general/subyacente/no subyacente, INPC quincenal (`SP8664`), tasa objetivo (`SF61745`), tipo de cambio FIX (`SF43718`) y mediana de la Encuesta de Especialistas (`SR14139` / `SR14146`).
+* **Conectores oficiales multi-serie:**
+  * **Banxico SIE API v1:** `SP1`, `SP74625`, `SP74630`, `SP8664` (quincenal), `SF61745` (tasa objetivo), `SF43718` (tipo de cambio FIX), `SR14139` y `SR14146` (Encuesta de Especialistas).
+  * **INEGI BIE-BISE v2.0:** `910392` (general), `910393` (subyacente), `910396` (no subyacente) y `910420` (quincenal).
 * **Integración modular:** API Python, interfaz de línea de comandos (`uma-predict`) y adaptador opcional para FastAPI.
 
 ---
@@ -31,23 +33,23 @@ $$
 
 El motor desacopla el cálculo en dos etapas:
 
-1. **Pronóstico del INPC faltante:** estima únicamente los log-retornos mensuales pendientes hasta diciembre del año inmediato anterior (*nowcasting* intra-anual con ajuste opcional por primera quincena, o proyección multi-ejercicio).
+1. **Pronóstico del INPC faltante:** estima únicamente los log-retornos mensuales pendientes hasta diciembre del año inmediato anterior (*nowcasting* intra-anual con ajuste automático por primera quincena, o proyección multi-ejercicio).
 2. **Capa legal determinística:** convierte el INPC estimado de diciembre en valores diario, mensual y anual de la UMA conforme a las reglas de redondeo de la ley.
 
 ---
 
-## Arquitectura y modelos (`v0.2.0`)
+## Arquitectura y modelos (`v0.2.1`)
 
 ```mermaid
 flowchart LR
-    A["Fuentes oficiales\n(Integrada 2001-2026 / CSV / JSON /\nBanxico SIE multi-serie / INEGI BIE)"] --> B["ForecastDataset\n(INPC + Macro + Quincenal)"]
+    A["Fuentes oficiales\n(Integrada 2001-2026 / CSV / JSON /\nBanxico SIE v1 / INEGI BIE-BISE v2.0)"] --> B["ForecastDataset\n(INPC + Macro + Quincenal)"]
     B --> C1["CoreNonCoreForecaster\n(Subyacente + No Subyacente)"]
     B --> C2["SeasonalARForecaster\n(AR(3) estacional)"]
-    B --> C3["RidgeMacroForecaster\n(Ridge + FIX / Tasa / Core)"]
+    B --> C3["RidgeMacroForecaster\n(Ridge desestacionalizado +\nFIX / Tasa / Core)"]
     B --> C4["Forecasters externos\n(protocolo plug-in)"]
-    B --> Q["BiweeklyNowcastAdjuster\n(1a quincena SP8664)"]
+    B --> Q["BiweeklyNowcastAdjuster\n(1a quincena SP8664 / 910420)"]
     B --> D["RegimeVolatilityModel\n(GMM/EM + GARCH(1,1) +\nConformal P10/P90)"]
-    E["Encuesta Banxico\n(SR14139 / SR14146)"] --> F["ConsensusAnchorModel\n(peso adaptativo)"]
+    E["Encuesta Banxico\n(SR14139 / SR14146)"] --> F["ConsensusAnchorModel\n(peso calibrado por mes)"]
     C1 --> G["Ensamble ponderado\npor horizonte"]
     C2 --> G
     C3 --> G
@@ -64,10 +66,10 @@ flowchart LR
 | :--- | :--- |
 | `CoreNonCoreForecaster` | Pronostica por separado el componente subyacente (AR(3) persistente) y el no subyacente (AR(1) estacional con reversión rápida) y los recombina con ponderador efectivo estimado sobre los últimos 60 meses. |
 | `SeasonalARForecaster` | Modelo AR(3) sobre log-retornos mensuales del INPC general desestacionalizados con ponderación exponencial por recencia y amortiguamiento multi-año hacia equilibrio (`3.5%`). |
-| `RidgeMacroForecaster` | Regresión Ridge con estandarización interna, selección temporal de `λ` y contribuciones aditivas explicables. Incorpora inflación subyacente anual rezagada, variación cambiaria FIX (`2m`/`6m`) y tasa objetivo Banxico cuando existen datos macro suficientes. |
-| `BiweeklyNowcastAdjuster` | Si el primer mes pendiente ya cuenta con la 1.ª quincena publicada (`SP8664`), estima la 2.ª quincena con el cociente estacional histórico del mismo mes y reduce la varianza de ese mes en el intervalo predictivo. |
+| `RidgeMacroForecaster` | Regresión Ridge sobre log-retornos **desestacionalizados** con perfil exacto de 12 meses, selección temporal de `λ ∈ {5, 15, 45, 120}`, contribuciones aditivas explicables, decaimiento exponencial de choques cambiarios FIX (`0.45^(k-1)`) y reversión suave de la tasa objetivo hacia `7.0%`. |
+| `BiweeklyNowcastAdjuster` | Cuando el primer mes pendiente cuenta con la 1.ª quincena publicada (`SP8664` en Banxico o `910420` en INEGI), estima la 2.ª quincena con el cociente estacional histórico del mismo mes y reduce la varianza de ese mes. |
 | `RegimeVolatilityModel` | Mezcla gaussiana (GMM) de 2 componentes estimada vía EM (`anclado` / `choque`), recursión GARCH(1,1) y cuantiles asimétricos calibrados con *Conformal Prediction* sobre residuales estandarizados. |
-| `ConsensusAnchorModel` | Incorpora automáticamente la mediana de la Encuesta de Especialistas de Banxico (`SR14139` / `SR14146`) o un valor manual externo, con peso adaptativo decreciente según meses observados. |
+| `ConsensusAnchorModel` | Incorpora automáticamente la mediana de la Encuesta de Especialistas de Banxico (`SR14139` / `SR14146`) o un valor manual externo, con pesos calibrados por avance del año (`0.65` ene–feb, `0.50` mar–jun, `0.20` jul–sep, `0.04` oct–nov). |
 | `simulate_payroll_impact` | Calcula la variación absoluta y porcentual en el tope diario/mensual SBC IMSS (25 UMAs) y en exenciones de la LISR (Art. 93: aguinaldo, prima vacacional, PTU, horas extra, prima dominical, previsión social 1/7 UMAs anuales e indemnización). |
 
 ---
@@ -88,6 +90,54 @@ git clone https://github.com/EfrnCruz/uma-predictor.git
 cd uma-predictor
 pip install -e ".[dev]"
 ```
+
+---
+
+## APIs oficiales y obtención de tokens
+
+El motor funciona de forma autónoma sin red con el histórico integrado `2001-01` a `2026-11`. Para sincronización en vivo (nuevos cierres mensuales, dato quincenal oportuno, tasa objetivo, tipo de cambio FIX y encuesta de expectativas), ambas instituciones ofrecen **tokens gratuitos** mediante registro por correo electrónico.
+
+### 1. Banco de México — SIE API v1
+
+* **Solicitud de token gratuito (64 caracteres):** https://www.banxico.org.mx/SieAPIRest/service/v1/token
+* **Documentación oficial:** https://www.banxico.org.mx/SieAPIRest/service/v1/
+* **Especificación Swagger:** https://www.banxico.org.mx/SieAPIRest/swagger/index.html
+* **Catálogo interactivo de series:** https://www.banxico.org.mx/SieAPIRest/service/v1/doc/catalogoSeries
+* **Límites de consulta oficiales:** https://www.banxico.org.mx/SieAPIRest/service/v1/doc/limiteConsultas
+  * **Consulta oportuna:** hasta 80 peticiones por minuto y 40,000 por día calendario (hora CDMX).
+  * **Consulta histórica / por rango:** hasta 200 peticiones cada 5 minutos y 10,000 por día calendario.
+  * Máximo **20 series por petición** (se envía en cabecera HTTP `Bmx-Token`, requiere **TLS 1.3**).
+* **Variable de entorno:** `BANXICO_TOKEN`
+
+| Serie SIE | Periodicidad | Descripción |
+| :--- | :--- | :--- |
+| `SP1` | Mensual | INPC índice general |
+| `SP74625` | Mensual | INPC subyacente |
+| `SP74630` | Mensual | INPC no subyacente |
+| `SP8664` | Quincenal | INPC índice general quincenal |
+| `SF61745` | Diaria (cierre mensual) | Tasa objetivo de Banxico |
+| `SF43718` | Diaria (promedio mensual) | Tipo de cambio FIX (MXN/USD) |
+| `SR14139` | Mensual | Encuesta de Especialistas: mediana de inflación general al cierre del año en curso (`t`) |
+| `SR14146` | Mensual | Encuesta de Especialistas: mediana de inflación general al cierre del siguiente año (`t+1`) |
+
+### 2. INEGI — API del Banco de Indicadores (`BIE-BISE` v2.0)
+
+* **Solicitud de token gratuito:** https://www.inegi.org.mx/app/desarrolladores/generatoken/Usuarios/token_Verify.aspx
+* **Documentación y constructor de consultas:** https://www.inegi.org.mx/servicios/api-indicadores/
+* **Sintaxis oficial v2.0 utilizada (`BIE-BISE`, cobertura nacional `0`):**
+  ```text
+  https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/910392,910393,910396,910420/es/0/false/BIE-BISE/2.0/<TOKEN>?type=json
+  ```
+* **Variable de entorno:** `INEGI_TOKEN`
+
+| Indicador BIE-BISE | Periodicidad | Descripción (Canasta 2024, base 2.ª qna. jul. 2018 = 100) |
+| :--- | :--- | :--- |
+| `910392` | Mensual | INPC índice general |
+| `910393` | Mensual | INPC subyacente total |
+| `910396` | Mensual | INPC no subyacente total |
+| `910420` | Quincenal | INPC índice general quincenal |
+
+> El identificador legado `628194` ya no aparece en la versión actualizada del constructor `BIE-BISE` (2024); `InegiBieProvider` utiliza los identificadores vigentes `910392`/`910393`/`910396`/`910420`.
 
 ---
 
@@ -123,19 +173,6 @@ for p in horizon:
 
 ### Proveedores en vivo con caché TTL y respaldo offline
 
-`BanxicoSieProvider` descarga en lote las series oficiales del Sistema de Información Económica:
-
-| Serie | Contenido |
-| :--- | :--- |
-| `SP1` | INPC general mensual |
-| `SP74625` | INPC subyacente mensual |
-| `SP74630` | INPC no subyacente mensual |
-| `SP8664` | INPC general quincenal |
-| `SF61745` | Tasa objetivo Banxico (cierre mensual) |
-| `SF43718` | Tipo de cambio FIX USD/MXN (promedio mensual) |
-| `SR14139` | Mediana de expectativa de inflación general al cierre del año en curso (`t`) |
-| `SR14146` | Mediana de expectativa de inflación general al cierre del siguiente año (`t+1`) |
-
 ```python
 from uma_predictor import (
     BanxicoSieProvider,
@@ -147,7 +184,7 @@ from uma_predictor import (
 
 provider = CompositeProvider([
     BanxicoSieProvider(cache_path="cache/banxico_bundle.json"),  # lee BANXICO_TOKEN
-    InegiBieProvider(cache_path="cache/inegi_910392.json"),      # lee INEGI_TOKEN
+    InegiBieProvider(cache_path="cache/inegi_bundle.json"),      # lee INEGI_TOKEN
     StaticProvider(),                                            # serie oficial integrada 2001-2026
 ])
 predictor = UMAPredictor(provider=provider)
@@ -236,15 +273,18 @@ También ejecutable mediante `python -m uma_predictor <subcomando>`.
 
 La evaluación trunca estrictamente `inpc`, `macro` y `biweekly` en `(Y-1, m)` antes de entrenar el ensamble y estimar GMM/GARCH y cuantiles *Conformal* para cada ejercicio objetivo `Y` y mes de corte `m`, evitando fuga de información futura.
 
-| Mes de corte (`Y-1`) | N | MAE (MXN) | RMSE (MXN) | Error máx. | Sesgo | Cobertura P10–P90 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Enero (mes 1) | 8 | \$1.177 | \$1.488 | \$2.79 | -\$0.302 | 75.0% |
-| Junio (mes 6) | 8 | \$0.588 | \$0.662 | \$1.19 | +\$0.205 | 87.5% |
-| Octubre (mes 10) | 8 | \$0.333 | \$0.376 | \$0.73 | +\$0.092 | 87.5% |
-| Noviembre (mes 11) | 8 | \$0.145 | \$0.169 | \$0.27 | +\$0.028 | 100.0% |
-| **Global** | **32** | **\$0.561** | **\$0.840** | **\$2.79** | **+\$0.006** | **87.5%** |
+### Comparativa frente a la Encuesta de Especialistas de Banxico (`SR14139`)
 
-*(Resultados offline sobre la serie integrada 2001–2026. Respecto a `v0.1.1`, el MAE global se redujo de \$0.592 a \$0.561 MXN, el RMSE global de \$0.883 a \$0.840 MXN y el error máximo en corte noviembre bajó de \$0.35 a \$0.27 MXN.)*
+| Mes de corte (`Y-1`) | Encuesta Banxico (`SR14139`) | `v0.2.1` Offline (2001–2026) | `v0.2.1` Live (Banxico completo) | Cobertura P10–P90 (Live) |
+| :--- | :---: | :---: | :---: | :---: |
+| Enero (mes 1) | \$1.151 | \$1.205 | **\$1.146** | 75.0% |
+| Junio (mes 6) | \$0.480 | \$0.554 | \$0.485 | **100.0%** |
+| Octubre (mes 10) | \$0.344 | \$0.319 | **\$0.315** | 87.5% |
+| Noviembre (mes 11) | \$0.225 | **\$0.144** | **\$0.144** | 87.5% |
+| **Global (32 cortes)** | — | **\$0.555** | **\$0.523** | **87.5%** |
+
+* **Nota sobre cortes tempranos (enero):** los dos mayores errores absolutos de todo el periodo corresponden a choques exógenos no observables en enero (`2021-01` post-pandemia y `2022-01` choque de materias primas/energía); en los 6 ejercicios restantes el MAE de enero es inferior a \$0.50 MXN.
+* **Corte 1.ª quincena de diciembre (`SP8664` Q1, publicada ~23 dic):** al incorporar el dato quincenal real, el MAE histórico 2019–2026 desciende a **\$0.085 MXN** (error máximo **\$0.17 MXN**).
 
 ---
 

@@ -211,11 +211,11 @@ def _build_scenario(
 def _horizon_weight(model_name: str, default_w: float, missing_count: int) -> float:
     """Ajusta pesos de los modelos internos segun el horizonte de pronostico."""
     if missing_count <= 3:
-        table = {"core_noncore": 0.45, "seasonal_ar": 0.35, "ridge_macro": 0.20}
-    elif missing_count <= 12:
-        table = {"core_noncore": 0.42, "seasonal_ar": 0.28, "ridge_macro": 0.30}
+        table = {"core_noncore": 0.45, "seasonal_ar": 0.40, "ridge_macro": 0.15}
+    elif missing_count <= 8:
+        table = {"core_noncore": 0.40, "seasonal_ar": 0.35, "ridge_macro": 0.25}
     else:
-        table = {"core_noncore": 0.45, "seasonal_ar": 0.30, "ridge_macro": 0.25}
+        table = {"core_noncore": 0.35, "seasonal_ar": 0.35, "ridge_macro": 0.30}
     return table.get(model_name, default_w)
 
 

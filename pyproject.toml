@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uma-predictor"
-version = "0.2.0"
+version = "0.2.1"
 description = "Motor Python portable (cero dependencias obligatorias) para predecir la UMA en Mexico mediante nowcasting INPC, ensamble econometrico y Art. 4 Ley UMA."
 readme = "README.md"
 requires-python = ">=3.11"

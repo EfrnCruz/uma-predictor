@@ -172,10 +172,24 @@ def test_loaders_and_providers_with_mock_and_cache(tmp_path: Path) -> None:
         assert mock_get.call_count == 2
 
     inegi = InegiBieProvider(token="fake-token")
-    inegi_obs = inegi.parse_response(
-        {"Series": [{"OBSERVATIONS": [{"TIME_PERIOD": "2026/12", "OBS_VALUE": "148.85"}]}]}
+    inegi_bundle = inegi.parse_bundle(
+        {
+            "Series": [
+                {"INDICADOR": "910392", "OBSERVATIONS": [{"TIME_PERIOD": "2026/11", "OBS_VALUE": "148.176"}]},
+                {"INDICADOR": "910393", "OBSERVATIONS": [{"TIME_PERIOD": "2026/11", "OBS_VALUE": "147.072"}]},
+                {"INDICADOR": "910396", "OBSERVATIONS": [{"TIME_PERIOD": "2026/11", "OBS_VALUE": "151.503"}]},
+                {"INDICADOR": "910420", "OBSERVATIONS": [{"TIME_PERIOD": "2026/23", "OBS_VALUE": "149.754"}]},
+            ]
+        }
     )
-    assert len(inegi_obs) == 1 and inegi_obs[0].ym == (2026, 12)
+    assert len(inegi_bundle.inpc) == 1
+    assert inegi_bundle.inpc[0].ym == (2026, 11)
+    assert inegi_bundle.inpc[0].core_value == 147.072
+    assert inegi_bundle.inpc[0].non_core_value == 151.503
+    assert len(inegi_bundle.biweekly) == 1
+    assert inegi_bundle.biweekly[0].key == (2026, 12, 1)
+    assert inegi_bundle.biweekly[0].value == 149.754
+    assert "/es/0/false/BIE-BISE/2.0/" in inegi._build_url()
 
     class FailingProvider:
         name = "failing"

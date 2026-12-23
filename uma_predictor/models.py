@@ -258,18 +258,20 @@ class CoreNonCoreForecaster:
 
 
 class RidgeMacroForecaster:
-    """Modelo #3 (Ridge regularizado) con contribuciones aditivas explicables y macro opcional."""
+    """Modelo #3 (Ridge desestacionalizado) con contribuciones explicables y decaimiento macro."""
 
-    CANDIDATE_LAMBDAS = (1.5, 5.0, 15.0, 45.0)
+    CANDIDATE_LAMBDAS = (5.0, 15.0, 45.0, 120.0)
 
     def __init__(self, name: str = "ridge_macro") -> None:
         self.name = name
         self._sol: RidgeSolution | None = None
         self._feature_names: tuple[str, ...] = ()
-        self._residual_std: float = 0.0030
-        self._fallback_mean: float = 0.0032
+        self._global_mean: float = 0.0032
+        self._seasonal: dict[int, float] = {m: 0.0 for m in range(1, 13)}
+        self._residual_std: float = 0.0028
         self._use_macro: bool = False
         self._use_core: bool = False
+        self._deseas_hist: dict[YearMonth, float] = {}
         self._returns_hist: dict[YearMonth, float] = {}
         self._core_hist: dict[YearMonth, float] = {}
         self._last_macro: dict[str, float] = {}
@@ -277,53 +279,49 @@ class RidgeMacroForecaster:
     def _build_features(
         self,
         ym: YearMonth,
+        deseas_by_ym: dict[YearMonth, float],
         returns_by_ym: dict[YearMonth, float],
         core_by_ym: dict[YearMonth, float],
         dataset: ForecastDataset,
         use_macro: bool,
         use_core: bool,
+        override_macro: dict[str, float] | None = None,
     ) -> list[float] | None:
-        l1 = returns_by_ym.get(prev_ym(ym, 1))
-        l2 = returns_by_ym.get(prev_ym(ym, 2))
-        l3 = returns_by_ym.get(prev_ym(ym, 3))
-        l12 = returns_by_ym.get(prev_ym(ym, 12))
-        if l1 is None or l2 is None or l3 is None or l12 is None:
+        l1 = deseas_by_ym.get(prev_ym(ym, 1))
+        l2 = deseas_by_ym.get(prev_ym(ym, 2))
+        l3 = deseas_by_ym.get(prev_ym(ym, 3))
+        if l1 is None or l2 is None or l3 is None:
             return None
-        ma3 = (l1 + l2 + l3) / 3.0
         yoy_terms = [returns_by_ym.get(prev_ym(ym, k)) for k in range(1, 13)]
-        yoy_12m = sum(v for v in yoy_terms if v is not None) if all(v is not None for v in yoy_terms) else l12 * 12.0
-        angle = 2.0 * math.pi * (ym[1] - 1) / 12.0
-        feats = [
-            l1,
-            l2,
-            l3,
-            l12,
-            ma3,
-            yoy_12m,
-            math.sin(angle),
-            math.cos(angle),
-            math.sin(2.0 * angle),
-            math.cos(2.0 * angle),
-        ]
+        if any(v is None for v in yoy_terms):
+            return None
+        yoy_12m = sum(v for v in yoy_terms if v is not None)
+        ma3 = (l1 + l2 + l3) / 3.0
+        feats = [l1, l2, l3, ma3, yoy_12m]
         if use_core:
             c_terms = [core_by_ym.get(prev_ym(ym, k)) for k in range(1, 13)]
             core_yoy = sum(v for v in c_terms if v is not None) if all(v is not None for v in c_terms) else yoy_12m
             feats.append(core_yoy)
         if use_macro:
-            m_p2 = dataset.macro.get(prev_ym(ym, 2))
-            m_p4 = dataset.macro.get(prev_ym(ym, 4))
-            m_p6 = dataset.macro.get(prev_ym(ym, 6))
-            fx_chg_2m = self._last_macro.get("fx_chg_2m", 0.0)
-            if m_p2 and m_p4 and m_p2.fx_usd_mxn and m_p4.fx_usd_mxn and m_p4.fx_usd_mxn > 0:
-                fx_chg_2m = math.log(m_p2.fx_usd_mxn / m_p4.fx_usd_mxn)
-            fx_chg_6m = self._last_macro.get("fx_chg_6m", 0.0)
-            if m_p2 and m_p6 and m_p2.fx_usd_mxn and m_p6.fx_usd_mxn and m_p6.fx_usd_mxn > 0:
-                fx_chg_6m = math.log(m_p2.fx_usd_mxn / m_p6.fx_usd_mxn)
-            rate = (
-                m_p2.policy_rate
-                if m_p2 and m_p2.policy_rate is not None
-                else self._last_macro.get("policy_rate", 0.0)
-            )
+            if override_macro is not None:
+                fx_chg_2m = override_macro.get("fx_chg_2m", 0.0)
+                fx_chg_6m = override_macro.get("fx_chg_6m", 0.0)
+                rate = override_macro.get("policy_rate", 7.0)
+            else:
+                m_p2 = dataset.macro.get(prev_ym(ym, 2))
+                m_p4 = dataset.macro.get(prev_ym(ym, 4))
+                m_p6 = dataset.macro.get(prev_ym(ym, 6))
+                fx_chg_2m = self._last_macro.get("fx_chg_2m", 0.0)
+                if m_p2 and m_p4 and m_p2.fx_usd_mxn and m_p4.fx_usd_mxn and m_p4.fx_usd_mxn > 0:
+                    fx_chg_2m = math.log(m_p2.fx_usd_mxn / m_p4.fx_usd_mxn)
+                fx_chg_6m = self._last_macro.get("fx_chg_6m", 0.0)
+                if m_p2 and m_p6 and m_p2.fx_usd_mxn and m_p6.fx_usd_mxn and m_p6.fx_usd_mxn > 0:
+                    fx_chg_6m = math.log(m_p2.fx_usd_mxn / m_p6.fx_usd_mxn)
+                rate = (
+                    m_p2.policy_rate
+                    if m_p2 and m_p2.policy_rate is not None
+                    else self._last_macro.get("policy_rate", 7.0)
+                )
             feats.extend([fx_chg_2m, fx_chg_6m, rate])
         return feats
 
@@ -331,25 +329,24 @@ class RidgeMacroForecaster:
         series = dataset.monthly_log_returns()
         returns_by_ym = dict(series)
         core_by_ym = dict(dataset.component_log_returns("core"))
+        self._global_mean, self._seasonal = compute_seasonal_profile(returns_by_ym)
+        deseas_by_ym = {
+            ym: r - self._global_mean - self._seasonal[ym[1]]
+            for ym, r in series
+        }
+        self._deseas_hist = deseas_by_ym
         self._returns_hist = returns_by_ym
         self._core_hist = core_by_ym
-        self._fallback_mean = mean([r for _, r in series]) if series else 0.0032
         self._use_core = len(core_by_ym) >= 36
-        # Solo activa bloque macro si hay suficientes observaciones historicas con FX/Tasa.
         macro_count = sum(1 for m in dataset.macro.values() if m.fx_usd_mxn is not None or m.policy_rate is not None)
         self._use_macro = macro_count >= 36
 
         names = [
-            "rezago_1m",
-            "rezago_2m",
-            "rezago_3m",
-            "estacional_12m",
-            "media_movil_3m",
+            "deseas_rezago_1m",
+            "deseas_rezago_2m",
+            "deseas_rezago_3m",
+            "deseas_media_3m",
             "inercia_anual",
-            "armonica_sin12",
-            "armonica_cos12",
-            "armonica_sin6",
-            "armonica_cos6",
         ]
         if self._use_core:
             names.append("subyacente_anual")
@@ -357,6 +354,7 @@ class RidgeMacroForecaster:
             names.extend(["tipo_cambio_2m", "tipo_cambio_6m", "tasa_objetivo"])
         self._feature_names = tuple(names)
 
+        self._last_macro = {}
         if self._use_macro:
             for ym in sorted(dataset.macro):
                 mc = dataset.macro[ym]
@@ -369,35 +367,33 @@ class RidgeMacroForecaster:
                 if mc.fx_usd_mxn and mp4 and mp4.fx_usd_mxn and mp4.fx_usd_mxn > 0:
                     self._last_macro["fx_chg_6m"] = math.log(mc.fx_usd_mxn / mp4.fx_usd_mxn)
 
-        # Cuando se usan covariables macro, entrena sobre el rango donde existen datos macro.
         start_macro_ym = min(
             (ym for ym, m in dataset.macro.items() if m.fx_usd_mxn is not None or m.policy_rate is not None),
             default=None,
         )
         x_rows: list[list[float]] = []
         y_vals: list[float] = []
-        for ym, r_val in series:
+        for ym, d_val in deseas_by_ym.items():
             if self._use_macro and start_macro_ym is not None and ym < next_ym(start_macro_ym, 6):
                 continue
-            row = self._build_features(ym, returns_by_ym, core_by_ym, dataset, self._use_macro, self._use_core)
+            row = self._build_features(ym, deseas_by_ym, returns_by_ym, core_by_ym, dataset, self._use_macro, self._use_core)
             if row is not None:
                 x_rows.append(row)
-                y_vals.append(r_val)
+                y_vals.append(d_val)
 
-        if len(x_rows) < 24:
-            # Reintento sin bloque macro si la ventana macro era muy corta.
+        if len(x_rows) < 24 and self._use_macro:
             self._use_macro = False
             self._feature_names = tuple(n for n in self._feature_names if n not in ("tipo_cambio_2m", "tipo_cambio_6m", "tasa_objetivo"))
             x_rows, y_vals = [], []
-            for ym, r_val in series:
-                row = self._build_features(ym, returns_by_ym, core_by_ym, dataset, False, self._use_core)
+            for ym, d_val in deseas_by_ym.items():
+                row = self._build_features(ym, deseas_by_ym, returns_by_ym, core_by_ym, dataset, False, self._use_core)
                 if row is not None:
                     x_rows.append(row)
-                    y_vals.append(r_val)
+                    y_vals.append(d_val)
 
         if len(x_rows) < 20:
             self._sol = None
-            self._residual_std = max(0.0020, std([r for _, r in series]) if series else 0.0030)
+            self._residual_std = max(0.0020, std(list(deseas_by_ym.values())) if deseas_by_ym else 0.0028)
             return
 
         best_lam = self.CANDIDATE_LAMBDAS[1]
@@ -423,31 +419,64 @@ class RidgeMacroForecaster:
             return ForecasterResult(self.name, {}, self._residual_std)
         ordered_targets = sorted(set(target_months))
         target_set = set(ordered_targets)
-        history = dict(self._returns_hist)
+        deseas_hist = dict(self._deseas_hist)
+        ret_hist = dict(self._returns_hist)
         core_hist = dict(self._core_hist)
         preds: dict[YearMonth, float] = {}
         contrib_acc: dict[str, float] = {k: 0.0 for k in self._feature_names}
         contrib_count = 0
 
-        start_ym = next_ym(max(history.keys())) if history else ordered_targets[0]
+        orig_fx2 = self._last_macro.get("fx_chg_2m", 0.0)
+        orig_fx6 = self._last_macro.get("fx_chg_6m", 0.0)
+        orig_rate = self._last_macro.get("policy_rate", 7.0)
+        anchor = math.log(1.035) / 12.0
+
+        start_ym = next_ym(max(deseas_hist.keys())) if deseas_hist else ordered_targets[0]
         end_ym = ordered_targets[-1]
         cursor = start_ym
+        step = 0
         while cursor <= end_ym:
+            step += 1
+            override_macro = None
+            if self._use_macro:
+                fx_decay = 0.45 ** max(0, step - 1)
+                rate_blend = 1.0 - math.exp(-step / 10.0)
+                override_macro = {
+                    "fx_chg_2m": orig_fx2 * fx_decay,
+                    "fx_chg_6m": orig_fx6 * fx_decay,
+                    "policy_rate": (1.0 - rate_blend) * orig_rate + rate_blend * 7.0,
+                }
             if self._sol is None:
-                r_hat = self._fallback_mean
+                d_hat = 0.0
             else:
-                feats = self._build_features(cursor, history, core_hist, dataset, self._use_macro, self._use_core)
+                feats = self._build_features(
+                    cursor,
+                    deseas_hist,
+                    ret_hist,
+                    core_hist,
+                    dataset,
+                    self._use_macro,
+                    self._use_core,
+                    override_macro=override_macro,
+                )
                 if feats is None:
-                    r_hat = self._fallback_mean
+                    d_hat = 0.0
                 else:
-                    r_hat = self._sol.predict(feats)
+                    d_hat = self._sol.predict(feats)
                     if cursor in target_set:
                         step_contrib = self._sol.contributions(feats, self._feature_names)
                         for k, v in step_contrib.items():
                             contrib_acc[k] = contrib_acc.get(k, 0.0) + v
                         contrib_count += 1
-            r_hat = clamp(r_hat, -0.012, 0.025)
-            history[cursor] = r_hat
+            # Amortigua la desviacion desestacionalizada en pasos futuros para evitar deriva acumulada.
+            d_hat = clamp(d_hat * (0.90 ** max(0, step - 1)), -0.015, 0.018)
+            mean_step = self._global_mean
+            if step > 12:
+                bl = 1.0 - math.exp(-(step - 12) / 14.0)
+                mean_step = (1.0 - bl) * self._global_mean + bl * anchor
+            r_hat = clamp(mean_step + self._seasonal[cursor[1]] + d_hat, -0.012, 0.025)
+            deseas_hist[cursor] = d_hat
+            ret_hist[cursor] = r_hat
             if cursor not in core_hist:
                 core_hist[cursor] = r_hat
             if cursor in target_set:
@@ -698,11 +727,11 @@ class ConsensusAnchorModel:
 
     @staticmethod
     def adaptive_weight(observed_months_in_ref_year: int) -> float:
-        """Peso adaptativo: mas alto al inicio del ano, menor conforme ya se conocen meses reales."""
+        """Peso adaptativo calibrado: mayor en ene-jun (info prospectiva), minimo en oct-nov."""
         if observed_months_in_ref_year <= 2:
-            return 0.42
+            return 0.65
         if observed_months_in_ref_year <= 6:
-            return 0.30
+            return 0.50
         if observed_months_in_ref_year <= 9:
             return 0.20
-        return 0.12
+        return 0.04

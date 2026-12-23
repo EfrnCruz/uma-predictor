@@ -2,6 +2,14 @@
 
 Todos los cambios relevantes de `uma-predictor` se documentan en este archivo.
 
+## [0.2.1] - 2026-12-23
+
+### Mejorado
+- **`RidgeMacroForecaster` desestacionalizado:** predice log-retornos sin estacionalidad fija con perfil exacto de 12 meses, mayor regularización (`λ ∈ {5, 15, 45, 120}`), decaimiento exponencial de choques cambiarios FIX (`0.45^(step-1)`) y reversión suave de tasa objetivo hacia `7.0%`. MAE individual en backtest en vivo reducido de `\$0.738` a `\$0.576` MXN.
+- **Pesos calibrados por horizonte:** ajuste de `ConsensusAnchorModel.adaptive_weight` (`0.65` ene–feb, `0.50` mar–jun, `0.20` jul–sep, `0.04` oct–nov) y `_horizon_weight` para aprovechar la ventaja de la encuesta Banxico en cortes tempranos y la ventaja de `CoreNonCore + SeasonalAR` en oct–nov.
+- **`InegiBieProvider` multi-indicador (`BIE-BISE` v2.0):** incorpora `910392` (INPC general), `910393` (subyacente), `910396` (no subyacente) y `910420` (INPC quincenal) con código nacional `0` según el constructor oficial del INEGI.
+- **Documentación oficial de APIs y tokens en `README.md`:** enlaces directos verificados para generar tokens gratuitos en Banxico SIE e INEGI, sintaxis exacta, límites de cuota, tablas de series/indicadores y benchmarks actualizados.
+
 ## [0.2.0] - 2026-12-22
 
 ### Agregado

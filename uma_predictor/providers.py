@@ -412,27 +412,50 @@ class BanxicoSieProvider(_CachedHttpProvider):
 
 
 class InegiBieProvider(_CachedHttpProvider):
-    """Conector a la API de Indicadores de INEGI (BIE-BISE v2.0, indicador 910392)."""
+    """Conector multi-indicador a la API del Banco de Indicadores de INEGI (BIE-BISE v2.0).
+
+    Indicadores oficiales actualizados (Canasta 2024, base 2a quincena de julio 2018 = 100):
+    - 910392: INPC indice general mensual
+    - 910393: INPC subyacente total mensual
+    - 910396: INPC no subyacente total mensual
+    - 910420: INPC indice general quincenal
+    """
 
     name = "inegi_bie"
     DEFAULT_INDICATOR = "910392"
+    MONTHLY_INDICATORS = ("910392", "910393", "910396")
+    BIWEEKLY_INDICATOR = "910420"
 
     def __init__(
         self,
         token: str | None = None,
         indicator_id: str = DEFAULT_INDICATOR,
+        geo_code: str = "0",
         cache_path: str | Path | None = None,
         ttl_seconds: int = 86400,
-        timeout: float = 10.0,
+        timeout: float = 15.0,
+        include_extended: bool = True,
     ) -> None:
         super().__init__(cache_path=cache_path, ttl_seconds=ttl_seconds, timeout=timeout)
         self._token = (token if token is not None else os.environ.get("INEGI_TOKEN", "")).strip()
         self.indicator_id = indicator_id
+        self.geo_code = str(geo_code or "0").strip()
+        self.include_extended = include_extended
 
-    def _build_url(self) -> str:
+    def _build_url(self, indicator_ids: str | Sequence[str] | None = None) -> str:
+        if indicator_ids is None:
+            ids = (
+                ",".join((*self.MONTHLY_INDICATORS, self.BIWEEKLY_INDICATOR))
+                if self.include_extended
+                else self.indicator_id
+            )
+        elif isinstance(indicator_ids, str):
+            ids = indicator_ids
+        else:
+            ids = ",".join(indicator_ids)
         return (
             "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/"
-            f"{self.indicator_id}/es/00000/false/BIE-BISE/2.0/{self._token}?type=json"
+            f"{ids}/es/{self.geo_code}/false/BIE-BISE/2.0/{self._token}?type=json"
         )
 
     def status(self) -> dict[str, Any]:
@@ -440,7 +463,11 @@ class InegiBieProvider(_CachedHttpProvider):
             "name": self.name,
             "configured": bool(self._token),
             "live": True,
-            "series_or_indicator": self.indicator_id,
+            "series_or_indicator": (
+                ",".join((*self.MONTHLY_INDICATORS, self.BIWEEKLY_INDICATOR))
+                if self.include_extended
+                else self.indicator_id
+            ),
             "series_loaded": list(self._series_loaded),
             "last_sync": self._last_sync,
             "last_count": self._last_count,
@@ -461,12 +488,18 @@ class InegiBieProvider(_CachedHttpProvider):
             return self._read_bundle_cache(allow_stale=True) or ProviderBundle()
         try:
             data = self._http_get_json(self._build_url())
-            obs = self.parse_response(data)
-            bundle = ProviderBundle(inpc=obs)
-            self._series_loaded = [self.indicator_id] if obs else []
+            bundle = self.parse_bundle(data)
+            loaded = sorted(
+                {
+                    str(s.get("INDICADOR") or "").strip()
+                    for s in (data.get("Series") or [])
+                    if s.get("OBSERVATIONS")
+                }
+            )
+            self._series_loaded = [x for x in loaded if x]
             self._write_bundle_cache(bundle, self._series_loaded)
             self._last_sync = _utc_iso()
-            self._last_count = len(obs)
+            self._last_count = len(bundle.inpc)
             self._last_error = None
             return bundle
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
@@ -474,25 +507,96 @@ class InegiBieProvider(_CachedHttpProvider):
             return self._read_bundle_cache(allow_stale=True) or ProviderBundle()
 
     def parse_response(self, payload: dict) -> list[InpcObservation]:
+        return self.parse_bundle(payload).inpc
+
+    @staticmethod
+    def _parse_time_period_ym(tp: str) -> tuple[int, int] | None:
+        raw = tp.strip()
+        sep = "/" if "/" in raw else ("-" if "-" in raw else None)
+        if not sep:
+            return None
+        parts = raw.split(sep)
+        if len(parts) < 2:
+            return None
+        try:
+            year, month = int(parts[0]), int(parts[1])
+            if 1990 <= year <= 2150 and 1 <= month <= 12:
+                return (year, month)
+        except ValueError:
+            return None
+        return None
+
+    @staticmethod
+    def _parse_biweekly_period(tp: str) -> tuple[int, int, int] | None:
+        """Convierte 'YYYY/QQ' (QQ=01..24) o 'YYYY/MM/Q' (Q=1|2) a (year, month, fortnight)."""
+        raw = tp.strip()
+        sep = "/" if "/" in raw else ("-" if "-" in raw else None)
+        if not sep:
+            return None
+        parts = raw.split(sep)
+        try:
+            if len(parts) >= 3:
+                year, month, fn = int(parts[0]), int(parts[1]), int(parts[2])
+                if 1990 <= year <= 2150 and 1 <= month <= 12 and fn in (1, 2):
+                    return (year, month, fn)
+            elif len(parts) == 2:
+                year, qq = int(parts[0]), int(parts[1])
+                if 1990 <= year <= 2150 and 1 <= qq <= 24:
+                    month = (qq + 1) // 2
+                    fn = 1 if qq % 2 == 1 else 2
+                    return (year, month, fn)
+        except ValueError:
+            return None
+        return None
+
+    def parse_bundle(self, payload: dict) -> ProviderBundle:
         series_list = payload.get("Series") or []
-        out: list[InpcObservation] = []
+        general: dict[tuple[int, int], float] = {}
+        core: dict[tuple[int, int], float] = {}
+        non_core: dict[tuple[int, int], float] = {}
+        biweekly: list[BiweeklyObservation] = []
+
         for s in series_list:
+            ind_id = str(s.get("INDICADOR") or self.indicator_id).strip()
             for item in s.get("OBSERVATIONS") or []:
                 val_raw = str(item.get("OBS_VALUE") or "").strip()
                 if not val_raw or val_raw.lower() in ("null", "none", "n/e"):
                     continue
+                try:
+                    val = float(val_raw)
+                except ValueError:
+                    continue
+                if val <= 0:
+                    continue
                 tp = str(item.get("TIME_PERIOD") or "").strip()
-                sep = "/" if "/" in tp else ("-" if "-" in tp else None)
-                if not sep:
-                    continue
-                parts = tp.split(sep)
-                if len(parts) < 2:
-                    continue
-                year, month = int(parts[0]), int(parts[1])
-                val = float(val_raw)
-                if val > 0:
-                    out.append(InpcObservation(year=year, month=month, value=val, source=self.name))
-        return out
+                if ind_id == self.BIWEEKLY_INDICATOR:
+                    parsed_b = self._parse_biweekly_period(tp)
+                    if parsed_b is not None:
+                        y, m, fn = parsed_b
+                        biweekly.append(BiweeklyObservation(year=y, month=m, fortnight=fn, value=val, source=self.name))
+                else:
+                    ym = self._parse_time_period_ym(tp)
+                    if ym is None:
+                        continue
+                    if ind_id == "910393":
+                        core[ym] = val
+                    elif ind_id == "910396":
+                        non_core[ym] = val
+                    else:
+                        general[ym] = val
+
+        inpc_obs = [
+            InpcObservation(
+                year=y,
+                month=m,
+                value=general[(y, m)],
+                core_value=core.get((y, m)),
+                non_core_value=non_core.get((y, m)),
+                source=self.name,
+            )
+            for (y, m) in sorted(general.keys())
+        ]
+        return ProviderBundle(inpc=inpc_obs, biweekly=biweekly)
 
 
 def _merge_bundles(base: ProviderBundle, override: ProviderBundle) -> ProviderBundle:
